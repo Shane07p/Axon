@@ -19,7 +19,8 @@ struct Saved {
 // Missing, unreadable or malformed state means a fresh download.
 std::vector<Saved> load_checkpoint(const std::filesystem::path& file);
 
-// Flush the new state before replacing the old one, then flush the directory.
+// Replaces the old state atomically. Everything already written to that file
+// system, the downloaded files included, is on disk before the new state is.
 void save_checkpoint(const std::filesystem::path& file, std::span<const Saved> files);
 
 }  // namespace axon::detail

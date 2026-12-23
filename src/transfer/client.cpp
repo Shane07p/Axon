@@ -95,13 +95,11 @@ enum class FileState { Todo, Busy, Done };
 
 struct FileProgress {
     FileState state = FileState::Todo;  // guarded by Download::mu_
-    std::uint64_t saved = 0;           // durable bytes, guarded by Download::mu_
-    std::uint32_t saved_crc = 0;       // CRC of those bytes, guarded by Download::mu_
-    // Touched only by the connection holding the file Busy:
+    // Changed only by the connection holding the file Busy, under mu_ so that
+    // checkpoint() may read them; that connection may read them without it.
     std::uint64_t got = 0;  // bytes in the temporary file
     std::uint32_t crc = 0;  // CRC-32 of those bytes
-    File part{};            // stays open while the file is unfinished
-    Clock::time_point last_sync = Clock::now();
+    File part{};            // stays open while the file is unfinished; not used by checkpoint()
 };
 
 // One download: a session shared by several connections, each on its own
@@ -123,8 +121,7 @@ private:
 
     Link open_session();  // a new session; retried once a session was lost
     void restore();
-    void checkpoint(bool force = false);  // under mu_, or after every worker has joined
-    void sync_progress(std::uint32_t id);
+    void checkpoint(bool force = false);
     void adopt(const std::vector<FileEntry>& files);
     Link connect(const Get& get);
     void work(Link first);
@@ -173,6 +170,7 @@ private:
     std::exception_ptr fatal_;            // guarded by mu_
     std::exception_ptr last_error_;       // guarded by mu_
     std::exception_ptr changed_;          // a FileChanged reply, guarded by mu_
+    bool saving_ = false;                 // guarded by mu_: a connection is saving a checkpoint
     Clock::time_point last_save_ = Clock::now();  // guarded by mu_
 };
 
@@ -208,14 +206,6 @@ FetchStats Download::run() {
         fs::remove(dir_ / ".axon-state");
     } catch (...) {
         try {
-            for (std::size_t id = 0; id < progress_.size(); ++id) {
-                FileProgress& p = progress_[id];
-                if (p.part && p.got < files_[id].size) {
-                    p.part.sync();
-                    p.saved = p.got;
-                    p.saved_crc = p.crc;
-                }
-            }
             if (!files_.empty()) {
                 checkpoint(true);
             }
@@ -243,39 +233,35 @@ void Download::restore() {
             const auto size = File::open_read(path).size();
             if ((done && size == s.entry.size) || (!done && s.have > 0 && size >= s.have)) {
                 p.state = done ? FileState::Done : FileState::Todo;
-                p.got = p.saved = s.have;
-                p.crc = p.saved_crc = s.have_crc;
+                p.got = s.have;
+                p.crc = s.have_crc;
             }
         } catch (const std::system_error&) {  // missing or unusable data starts over
         }
     }
 }
 
+// Saves the progress of every file, at most about once a second unless forced.
+// Whichever connection finds it due does the work; the others carry on.
 void Download::checkpoint(bool force) {
-    const auto now = Clock::now();
-    if (!force && now - last_save_ < std::chrono::seconds{1}) {
-        return;
-    }
     std::vector<detail::Saved> saved;
-    for (std::size_t id = 0; id < files_.size(); ++id) {
-        saved.push_back({files_[id], progress_[id].saved, progress_[id].saved_crc});
+    {
+        const std::lock_guard lock{mu_};
+        if (!force && (saving_ || Clock::now() - last_save_ < std::chrono::seconds{1})) {
+            return;
+        }
+        saving_ = true;
+        for (std::size_t id = 0; id < files_.size(); ++id) {
+            const FileProgress& p = progress_[id];
+            // Complete means checked and renamed, not just received.
+            const bool pending = p.got == files_[id].size && p.state != FileState::Done;
+            saved.push_back({files_[id], pending ? 0 : p.got, pending ? 0 : p.crc});
+        }
     }
     detail::save_checkpoint(dir_ / ".axon-state", saved);
-    last_save_ = now;
-}
-
-void Download::sync_progress(std::uint32_t id) {
-    FileProgress& p = progress_[id];
-    const auto now = Clock::now();
-    if (p.got == files_[id].size || now - p.last_sync < std::chrono::seconds{1}) {
-        return;  // a full file is published only after verification and rename
-    }
-    p.part.sync();
-    p.last_sync = now;
     const std::lock_guard lock{mu_};
-    p.saved = p.got;
-    p.saved_crc = p.crc;
-    checkpoint();
+    saving_ = false;
+    last_save_ = Clock::now();
 }
 
 Download::Link Download::connect(const Get& get) {
@@ -517,12 +503,16 @@ void Download::receive_rest(Link& link, std::uint32_t id, std::uint64_t& receive
             }
             const auto piece = std::span{buf}.first(n);
             p.part.write_at(piece, p.got);
-            p.crc = crc32_update(p.crc, piece);
-            p.got += n;
+            const std::uint32_t crc = crc32_update(p.crc, piece);
+            {
+                const std::lock_guard lock{mu_};
+                p.crc = crc;
+                p.got += n;
+            }
             received += n;
             received_.fetch_add(n, std::memory_order_relaxed);
             left -= n;
-            sync_progress(id);
+            checkpoint();
         }
     }
     if (p.crc != entry.crc) {
@@ -532,7 +522,6 @@ void Download::receive_rest(Link& link, std::uint32_t id, std::uint64_t& receive
         throw IntegrityError(std::format("{} is corrupt: CRC-32 {:08x}, expected {:08x}",
                                          printable(entry.name), p.crc, entry.crc));
     }
-    p.part.sync();
     p.part = File{};  // close before renaming
     fs::rename(part, dir_ / entry.name);
 }
@@ -579,13 +568,11 @@ void Download::give_back(std::vector<std::uint32_t>& ids) {
 void Download::finish_file(std::uint32_t id) {
     {
         const std::lock_guard lock{mu_};
-        progress_[id].saved = progress_[id].got;
-        progress_[id].saved_crc = progress_[id].crc;
-        checkpoint();
         progress_[id].state = FileState::Done;
         ++done_;
     }
     cv_.notify_all();
+    checkpoint();
 }
 
 // Stops every connection: shuts their sockets so none stays blocked.

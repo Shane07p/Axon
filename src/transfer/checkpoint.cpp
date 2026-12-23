@@ -81,17 +81,21 @@ void save_checkpoint(const fs::path& file, std::span<const Saved> files) {
     }
     w.put_u32(crc32_update(0, w.view()));
     const fs::path tmp = file.string() + ".tmp";
+    const fs::path parent = file.has_parent_path() ? file.parent_path() : fs::path{"."};
     try {
-        File out = File::open_write(tmp);
-        out.truncate(0);
-        out.write_at(w.view(), 0);
-        out.sync();
-        fs::rename(tmp, file);
-        const fs::path parent = file.has_parent_path() ? file.parent_path() : fs::path{"."};
         const Fd dir{::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         if (!dir) {
             throw_errno("open", parent.native());
         }
+        File out = File::open_write(tmp);
+        out.truncate(0);
+        out.write_at(w.view(), 0);
+        // One flush for the state and every file it describes. Flushing each
+        // file as it finishes made many small files over ten times slower.
+        if (::syncfs(dir.get()) != 0) {
+            throw_errno("syncfs", parent.native());
+        }
+        fs::rename(tmp, file);
         while (::fsync(dir.get()) != 0) {
             if (errno != EINTR) {
                 throw_errno("fsync", parent.native());

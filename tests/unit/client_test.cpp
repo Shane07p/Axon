@@ -777,6 +777,9 @@ TEST_F(FetchTest, CorruptFileIsRejectedAndNotKept) {
     EXPECT_THROW((void)fetch_from(server.port(), "t"), axon::IntegrityError);
     EXPECT_EQ(listing(out() / "t"), std::vector<std::string>{".axon-state"})
         << "neither x.txt nor its .part may remain";
+    const auto saved = axon::detail::load_checkpoint(out() / "t" / ".axon-state");
+    ASSERT_EQ(saved.size(), 1u);
+    EXPECT_EQ(saved[0].have, 0u) << "all its bytes arrived, but it is not finished";
 }
 
 TEST_F(FetchTest, DataAtTheWrongOffsetIsAProtocolError) {
@@ -928,8 +931,10 @@ TEST_F(FetchTest, InvalidOrUnusableSavedFilesStartOver) {
     }
 }
 
-TEST_F(FetchTest, CheckpointIsPublishedWhileTheDownloadIsStillRunning) {
+TEST_F(FetchTest, CheckpointIsPublishedOncePerSecondWhileTheDownloadIsRunning) {
     const FileEntry entry = file_entry("x", "abcdef");
+    const auto start = std::chrono::steady_clock::now();
+    bool too_early = false;
     std::vector<axon::detail::Saved> during;
     {
         const FakeServer server{[&](Socket& sock) {
@@ -937,8 +942,11 @@ TEST_F(FetchTest, CheckpointIsPublishedWhileTheDownloadIsStillRunning) {
             (void)reader.read(sock);
             send_message(sock, Ok{.session_id = 7, .files = std::vector<FileEntry>{entry}});
             (void)reader.read(sock);
-            std::this_thread::sleep_for(1100ms);  // cross the checkpoint interval
-            send_message(sock, Data{.bytes = bytes("abc")});
+            send_message(sock, Data{.bytes = bytes("ab")});
+            std::this_thread::sleep_for(100ms);
+            too_early = fs::exists(out() / "t" / ".axon-state") && std::chrono::steady_clock::now() - start < 1s;
+            std::this_thread::sleep_for(1s);
+            send_message(sock, Data{.offset = 2, .bytes = bytes("c")});
             const auto until = std::chrono::steady_clock::now() + 5s;
             do {
                 during = axon::detail::load_checkpoint(out() / "t" / ".axon-state");
@@ -952,6 +960,7 @@ TEST_F(FetchTest, CheckpointIsPublishedWhileTheDownloadIsStillRunning) {
         }};
         (void)fetch_from(server.port(), "t");
     }
+    EXPECT_FALSE(too_early);
     ASSERT_EQ(during.size(), 1u);
     EXPECT_EQ(during[0], (axon::detail::Saved{entry, 3, crc_of("abc")}));
     EXPECT_FALSE(fs::exists(out() / "t" / ".axon-state"));
