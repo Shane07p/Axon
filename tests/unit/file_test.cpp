@@ -67,6 +67,18 @@ TEST_F(FileTest, TruncateCutsTheTail) {
     EXPECT_EQ(read_all(f), "0123");
 }
 
+TEST_F(FileTest, StampTracksSizeAndModificationTimeOfTheOpenFile) {
+    const auto path = dir_ / "x";
+    axon::test::write_file(path, "abc");
+    const auto file = File::open_read(path);
+    const auto before = file.stamp();
+    axon::test::rewrite_file(path, "xyz");
+    EXPECT_EQ(file.stamp().size, before.size);
+    EXPECT_NE(file.stamp(), before);
+    axon::test::rewrite_file(path, "longer");
+    EXPECT_EQ(file.stamp().size, 6u);
+}
+
 TEST_F(FileTest, RejectsDirectories) {
     for (const bool write : {false, true}) {
         try {

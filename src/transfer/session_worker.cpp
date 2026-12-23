@@ -338,7 +338,9 @@ private:
             l.file = File::open_read(topic.file_path(r.file_id));
         } catch (const std::system_error& e) {
             log_msg("cannot serve file: {}", e.what());
-            refuse(l, ErrCode::Internal, std::format("cannot read {}", entry.name));
+            const bool deleted = e.code() == std::errc::no_such_file_or_directory;
+            refuse(l, deleted ? ErrCode::FileChanged : ErrCode::Internal,
+                   std::format("cannot read {}", entry.name));
             return;
         }
         l.current = r;
@@ -356,6 +358,13 @@ private:
         std::size_t n = 0;
         try {
             n = l.file.read_at(std::span{l.out}.subspan(data_start, want), l.pos);
+            // After the read: a write updates the modification time before its
+            // bytes can be read, so bytes of an edit are not sent. The client
+            // then opens a new session, which rescans the topic.
+            if (l.file.stamp() != session_.topic().stamps.at(r.file_id)) {
+                refuse(l, ErrCode::FileChanged, std::format("{} changed on the server", name));
+                return false;
+            }
         } catch (const std::system_error& e) {
             log_msg("cannot serve file: {}", e.what());
             refuse(l, ErrCode::Internal, std::format("cannot read {}", name));

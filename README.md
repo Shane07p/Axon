@@ -8,7 +8,8 @@ going and the transfer resumes from the exact byte.
 
 > Status: work in progress. `axon serve`, `axon list` and `axon fetch` work;
 > a download can use several connections and survives dropped ones, server
-> restarts and client restarts. Next: detecting files changed during a transfer.
+> restarts, client restarts and files changed during a transfer. Next: parallel
+> chunks for large files.
 
 ## Run
 
@@ -68,6 +69,13 @@ The file names `.axon-state` and `.axon-state.tmp` are reserved for this metadat
 Protocol version 2 uses SHA-256 to identify files across sessions and checkpoints;
 CRC-32 still verifies transferred bytes. Upgrade the client and server together.
 Version 1 checkpoints are ignored, so the first fetch after upgrading starts fresh.
+
+Files may change while the server runs. It compares each file's size and
+modification time with its last scan when a download starts and after every read,
+so bytes of an edited file are not sent under the old hash. The client then gets
+`FILE_CHANGED` and starts a new session: the server rescans the topic, reading only
+the files that changed, and the client fetches only those again. It gives up after
+its retry limit if files keep changing.
 
 For a client restart, interrupt a large fetch with Ctrl+C after a few seconds,
 then rerun it with the same topic and output folder:

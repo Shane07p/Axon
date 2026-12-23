@@ -79,6 +79,7 @@ enum class ErrCode : std::uint16_t {
     TopicMismatch = 5,
     BadRange = 6,
     Internal = 7,
+    FileChanged = 8,
 };
 
 // Either direction: the request failed and the connection will close.

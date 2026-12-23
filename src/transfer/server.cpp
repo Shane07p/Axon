@@ -47,30 +47,33 @@ void check_version(std::uint16_t version) {
     }
 }
 
-Topics summarize(const Dataset& dataset) {
-    Topics out;
-    for (const Topic& t : dataset.topics()) {
-        TopicInfo& info = out.topics.emplace_back();
-        info.name = t.name;
-        info.files = static_cast<std::uint32_t>(t.files.size());
-        for (const FileEntry& f : t.files) {
-            info.bytes += f.size;
+// Whether the topic's files are still the ones that were scanned.
+bool up_to_date(const Topic& topic) {
+    try {
+        for (std::size_t id = 0; id < topic.files.size(); ++id) {
+            if (File::open_read(topic.file_path(id)).stamp() != topic.stamps.at(id)) {
+                return false;
+            }
         }
+        return true;
+    } catch (const std::system_error&) {
+        return false;
     }
-    return out;
 }
 
 }  // namespace
 
 Server::Server(Dataset dataset, Listener listener, ServerConfig config)
-    : dataset_{std::move(dataset)},
-      listener_{std::move(listener)},
+    : listener_{std::move(listener)},
       port_{listener_.local_port()},
       config_{config},
       sessions_{config.session_ttl},
       wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)} {
     if (!wake_) {
         detail::throw_errno("eventfd");
+    }
+    for (const Topic& topic : dataset.topics()) {
+        topics_[topic.name].latest = std::make_shared<const Topic>(topic);
     }
 }
 
@@ -80,6 +83,57 @@ ServerStats Server::stats() const {
     return {.sessions_finished = sessions_finished_.load(),
             .payload_bytes = payload_bytes_.load(),
             .redundant_bytes = redundant_bytes_.load()};
+}
+
+Topics Server::summarize() {
+    const std::lock_guard lock{topics_mu_};
+    Topics out;
+    for (const auto& [name, slot] : topics_) {
+        TopicInfo& info = out.topics.emplace_back();
+        info.name = name;
+        info.files = static_cast<std::uint32_t>(slot.latest->files.size());
+        for (const FileEntry& file : slot.latest->files) {
+            info.bytes += file.size;
+        }
+    }
+    return out;
+}
+
+// The topic for a new session, rescanned first if its files changed: a client
+// resuming from a checkpoint skips the files it has by comparing this list.
+std::shared_ptr<const Topic> Server::fresh_topic(const std::string& name) {
+    const auto it = topics_.find(name);
+    if (it == topics_.end()) {
+        reject(ErrCode::UnknownTopic, std::format("no topic named '{}'", name));
+    }
+    TopicSlot& slot = it->second;
+    const std::lock_guard scanning{slot.scan_mu};
+    auto topic = [&] {
+        const std::lock_guard lock{topics_mu_};
+        return slot.latest;
+    }();
+    if (up_to_date(*topic)) {
+        return topic;
+    }
+    const auto now = Session::Clock::now();
+    if (now < slot.next_scan) {  // a file written all the time must not keep us hashing
+        reject(ErrCode::FileChanged, "files of this topic are changing; try again");
+    }
+    slot.next_scan = now + std::chrono::seconds{1};
+    std::vector<std::string> warnings;
+    try {
+        topic = std::make_shared<const Topic>(scan_topic(topic->dir, warnings, topic.get()));
+    } catch (const std::exception& e) {
+        log_msg("cannot rescan {}: {}", name, e.what());
+        reject(ErrCode::FileChanged, "files of this topic are changing; try again");
+    }
+    for (const auto& warning : warnings) {
+        log_msg("warning: {}", warning);
+    }
+    log_msg("rescanned {}: {} file(s)", name, topic->files.size());
+    const std::lock_guard lock{topics_mu_};  // LIST must not wait for a scan, so not under scan_mu alone
+    slot.latest = topic;
+    return topic;
 }
 
 // LIST is answered here. GET opens or resumes a session, is answered with OK,
@@ -94,8 +148,9 @@ void Server::handshake(Conn& conn, const std::string& who) {
     }
     if (const auto* list = std::get_if<List>(&*first)) {
         check_version(list->version);
-        send_message(sock, summarize(dataset_));
-        log_msg("{}: LIST, {} topic(s)", who, dataset_.topics().size());
+        const Topics topics = summarize();
+        send_message(sock, topics);
+        log_msg("{}: LIST, {} topic(s)", who, topics.topics.size());
         return;
     }
     const auto* get = std::get_if<Get>(&*first);
@@ -107,11 +162,8 @@ void Server::handshake(Conn& conn, const std::string& who) {
     std::shared_ptr<Session> session;
     Ok ok;
     if (get->session_id == 0) {
-        const Topic* topic = dataset_.find(get->topic);
-        if (topic == nullptr) {
-            reject(ErrCode::UnknownTopic, std::format("no topic named '{}'", get->topic));
-        }
-        session = sessions_.create(*topic);
+        const auto topic = fresh_topic(get->topic);
+        session = sessions_.create(topic);
         ok.files = topic->files;
         log_msg("{}: GET {}, new session {:016x}, {} file(s)", who, topic->name, session->id(),
                 topic->files.size());

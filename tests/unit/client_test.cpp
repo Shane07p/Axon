@@ -148,17 +148,12 @@ TEST_F(FetchTest, UnknownTopicIsAServerError) {
     EXPECT_FALSE(fs::exists(out() / "zebras"));
 }
 
-TEST_F(FetchTest, FileThatShrankOnTheServerLeavesNothingBehind) {
+TEST_F(FetchTest, FileThatShrankOnTheServerUsesAFreshManifest) {
     write_file(data() / "t" / "a.bin", std::string(200'000, 'a'));
     LiveServer server{data()};
     fs::resize_file(data() / "t" / "a.bin", 10);
-    try {
-        (void)fetch_from(server.port(), "t");
-        FAIL() << "fetch should have failed";
-    } catch (const axon::ServerError& e) {
-        EXPECT_EQ(e.code, ErrCode::Internal) << e.what();
-    }
-    EXPECT_FALSE(fs::exists(out() / "t" / "a.bin"));
+    EXPECT_EQ(fetch_from(server.port(), "t").bytes, 10u);
+    EXPECT_EQ(read_file(out() / "t" / "a.bin"), std::string(10, 'a'));
 }
 
 TEST_F(FetchTest, ListsTheServersTopics) {
@@ -633,7 +628,7 @@ TEST_F(FetchTest, NoMoreConnectionsThanFiles) {
 TEST_F(FetchTest, FatalErrorStopsEveryConnectionPromptly) {
     write_topic(data() / "t", 30);
     LiveServer server{data()};
-    fs::resize_file(data() / "t" / "f000.bin", 10);  // shrinks after the scan: the server reports it
+    fs::create_directories(out() / "t" / "f000.bin");  // a file cannot be renamed over a directory
     std::size_t retries = 0;
     const auto t0 = std::chrono::steady_clock::now();
     EXPECT_THROW((void)axon::fetch({.host = "127.0.0.1",
@@ -644,7 +639,7 @@ TEST_F(FetchTest, FatalErrorStopsEveryConnectionPromptly) {
                                     .timeout = 20s,
                                     .on_retry = [&retries](const std::string&,
                                                            std::chrono::milliseconds) { ++retries; }}),
-                 axon::ServerError);
+                 fs::filesystem_error);
     EXPECT_LT(std::chrono::steady_clock::now() - t0, 5s) << "the other connections must not linger";
     EXPECT_EQ(retries, 0u) << "an abort is not a reconnect";
 }
@@ -970,6 +965,56 @@ TEST_F(FetchTest, CheckpointNamesCannotBeOverwrittenByDownloadedFiles) {
             send_message(sock, Ok{.session_id = 7, .files = std::vector<FileEntry>{{name, 0, 0}}});
         }};
         EXPECT_THROW((void)fetch_from(server.port(), "t"), axon::ProtocolError);
+    }
+}
+
+TEST_F(FetchTest, SameSizeEditBetweenFetchesUsesTheNewContent) {
+    write_file(data() / "t" / "x", "before");
+    LiveServer server{data()};
+    (void)fetch_from(server.port(), "t");
+    axon::test::rewrite_file(data() / "t" / "x", "AFTER!");
+    (void)fetch_from(server.port(), "t");
+    EXPECT_EQ(read_file(out() / "t" / "x"), "AFTER!");
+}
+
+TEST_F(FetchTest, ChangedCompletedCheckpointFileIsNotSkipped) {
+    write_file(data() / "t" / "x", "before");
+    write_file(out() / "t" / "x", "before");
+    const std::vector<axon::detail::Saved> saved{{file_entry("x", "before"), 6, crc_of("before")}};
+    axon::detail::save_checkpoint(out() / "t" / ".axon-state", saved);
+    LiveServer server{data()};
+    axon::test::rewrite_file(data() / "t" / "x", "AFTER!");
+    EXPECT_EQ(fetch_from(server.port(), "t").received, 6u);
+    EXPECT_EQ(read_file(out() / "t" / "x"), "AFTER!");
+}
+
+TEST_F(FetchTest, RepeatedFileChangesGiveUpWithinTheRetryLimit) {
+    for (const bool during_handshake : {false, true}) {
+        SCOPED_TRACE(during_handshake);
+        std::atomic<int> attempts{0};
+        const FakeServer server{[&](Socket& sock, int i) {
+            MessageReader reader;
+            (void)reader.read(sock);
+            ++attempts;
+            if (i == 3) {
+                send_message(sock, Err{.code = ErrCode::Internal, .reason = "retry limit exceeded"});
+                return;
+            }
+            if (!during_handshake) {
+                send_message(sock, Ok{.session_id = 7, .files = std::vector<FileEntry>{file_entry("x", "abc")}});
+                (void)reader.read(sock);
+            }
+            send_message(sock, Err{.code = ErrCode::FileChanged, .reason = "still changing"});
+        }, 4};
+        try {
+            (void)axon::fetch({.host = "127.0.0.1", .port = server.port(), .topic = "t",
+                                .output = out(), .timeout = 5s,
+                                .retry = {.max_failures = 3, .first_delay = 1ms, .max_delay = 1ms}});
+            FAIL() << "continuously changing files must not loop forever";
+        } catch (const axon::ServerError& e) {
+            EXPECT_EQ(e.code, ErrCode::FileChanged);
+        }
+        EXPECT_EQ(attempts, 3);
     }
 }
 

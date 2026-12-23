@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <utility>
 
 #include "axon/log.hpp"
 #include "sys_error.hpp"
@@ -23,9 +24,9 @@ std::uint64_t random_id() {
 
 }  // namespace
 
-Session::Session(std::uint64_t id, const Topic& topic)
-    : id_{id}, topic_{&topic}, max_sent_(topic.files.size(), 0) {
-    for (const auto& f : topic.files) {
+Session::Session(std::uint64_t id, std::shared_ptr<const Topic> topic)
+    : id_{id}, topic_{std::move(topic)}, max_sent_(topic_->files.size(), 0) {
+    for (const auto& f : topic_->files) {
         total_bytes_ += f.size;
     }
 }
@@ -65,7 +66,7 @@ Session::Clock::time_point Session::last_active() const {
     return last_active_;
 }
 
-std::shared_ptr<Session> SessionTable::create(const Topic& topic) {
+std::shared_ptr<Session> SessionTable::create(std::shared_ptr<const Topic> topic) {
     const std::lock_guard lock{mu_};
     expire_idle();
     std::uint64_t id = 0;

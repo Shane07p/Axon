@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -77,11 +78,20 @@ private:
     void reap();  // joins finished handshake threads and session workers
     void close_all() noexcept;
 
-    Dataset dataset_;
+    struct TopicSlot {
+        std::shared_ptr<const Topic> latest{};   // guarded by topics_mu_; sessions share it
+        std::mutex scan_mu{};                    // one rescan at a time; others wait for its result
+        Session::Clock::time_point next_scan{};  // guarded by scan_mu
+    };
+    std::shared_ptr<const Topic> fresh_topic(const std::string& name);
+    proto::Topics summarize();
+
+    std::mutex topics_mu_;
+    std::map<std::string, TopicSlot> topics_;  // topics are only added in the constructor
     Listener listener_;
     std::uint16_t port_;
     ServerConfig config_;
-    SessionTable sessions_;  // after dataset_: sessions point into it
+    SessionTable sessions_;
     std::atomic<std::uint64_t> sessions_finished_{0};
     std::atomic<std::uint64_t> payload_bytes_{0};
     std::atomic<std::uint64_t> redundant_bytes_{0};

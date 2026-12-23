@@ -16,7 +16,8 @@ using axon::Session;
 using axon::SessionTable;
 using axon::Topic;
 
-const Topic topic{.name = "t", .dir = "/nowhere", .files = {{"a", 100, 0}, {"b", 50, 0}}};
+const auto topic = std::make_shared<const Topic>(
+    Topic{.name = "t", .dir = "/nowhere", .files = {{"a", 100, 0}, {"b", 50, 0}}});
 
 TEST(Session, CountsBytesSentAgainBelowTheHighWaterMark) {
     Session s{1, topic};
@@ -40,6 +41,18 @@ TEST(Session, CountsConnections) {
     EXPECT_EQ(s.stats().connections, 2u);
 }
 
+TEST(Session, OwnsItsTopicUntilTheSessionEnds) {
+    auto snapshot = std::make_shared<const Topic>(*topic);
+    const std::weak_ptr<const Topic> weak = snapshot;
+    {
+        const Session session{1, snapshot};
+        snapshot.reset();
+        ASSERT_FALSE(weak.expired());
+        EXPECT_EQ(session.topic().name, "t");
+    }
+    EXPECT_TRUE(weak.expired());
+}
+
 TEST(SessionTable, IdsAreRandomNonZeroAndUnique) {
     SessionTable table{10min};
     std::set<std::uint64_t> ids;
@@ -56,7 +69,7 @@ TEST(SessionTable, FindAndFinish) {
     SessionTable table{10min};
     const auto id = table.create(topic)->id();
     ASSERT_NE(table.find(id), nullptr);
-    EXPECT_EQ(&table.find(id)->topic(), &topic);
+    EXPECT_EQ(&table.find(id)->topic(), topic.get());
     EXPECT_EQ(table.find(id + 1), nullptr);
     table.finish(id);
     EXPECT_EQ(table.find(id), nullptr);

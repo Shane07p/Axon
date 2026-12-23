@@ -75,11 +75,16 @@ void File::write_at(std::span<const std::byte> data, std::uint64_t offset) {
 }
 
 std::uint64_t File::size() const {
+    return stamp().size;
+}
+
+FileStamp File::stamp() const {
     struct stat st{};
     if (::fstat(fd_.get(), &st) != 0) {
         detail::throw_errno("stat", path_.native());
     }
-    return static_cast<std::uint64_t>(st.st_size);
+    return {static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(st.st_mtim.tv_sec),
+            static_cast<std::int64_t>(st.st_mtim.tv_nsec)};
 }
 
 void File::truncate(std::uint64_t length) {

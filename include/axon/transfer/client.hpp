@@ -82,6 +82,8 @@ struct FetchStats {
 // over. The very first connect is not retried, so a wrong address fails at once.
 // Progress is checkpointed about once a second and on failure; rerunning fetch
 // keeps saved data for unchanged files, including files already completed.
+// A file that changed on the server also means a new session, at most
+// retry.max_failures times: a topic that keeps changing ends in ServerError.
 //
 // Throws std::invalid_argument for an invalid topic name, ServerError,
 // ProtocolError, IntegrityError, std::system_error for disk errors, and

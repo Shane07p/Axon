@@ -137,7 +137,7 @@ private:
     std::vector<std::uint32_t> claim(bool& send_ack);
     void give_back(std::vector<std::uint32_t>& ids);
     void finish_file(std::uint32_t id);
-    void abort(std::exception_ptr fatal, bool session_lost);
+    void abort(std::exception_ptr error, bool session_lost);
     bool is_aborted();
     bool all_done();
     bool sleep_unless_aborted(std::chrono::milliseconds wait);
@@ -172,12 +172,14 @@ private:
     bool ack_claimed_ = false;            // guarded by mu_
     std::exception_ptr fatal_;            // guarded by mu_
     std::exception_ptr last_error_;       // guarded by mu_
+    std::exception_ptr changed_;          // a FileChanged reply, guarded by mu_
     Clock::time_point last_save_ = Clock::now();  // guarded by mu_
 };
 
 FetchStats Download::run() {
     const auto start = Clock::now();
     restore();
+    Backoff changes{req_.retry, seed_};
     try {
         for (;;) {
             work(open_session());
@@ -190,6 +192,16 @@ FetchStats Download::run() {
             }
             if (!session_lost_) {
                 std::rethrow_exception(last_error_);  // every connection gave up
+            }
+            if (changed_) {
+                if (!changes.failed(false)) {
+                    std::rethrow_exception(changed_);
+                }
+                const auto wait = changes.next_wait();
+                if (req_.on_retry) {
+                    req_.on_retry("server refused: FILE_CHANGED; opening a new session", wait);
+                }
+                std::this_thread::sleep_for(wait);
             }
             reset();  // the server forgot the session: open a new one
         }
@@ -303,6 +315,10 @@ Download::Link Download::open_session() {
             if (!backoff.failed(false)) {
                 throw;
             }
+        } catch (const ServerError& e) {
+            if (e.code != ErrCode::FileChanged || !backoff.failed(false)) {
+                throw;
+            }
         }
         std::this_thread::sleep_for(backoff.next_wait());
     }
@@ -378,8 +394,8 @@ void Download::worker(std::size_t index, std::optional<Link> link) {
             track(&link->sock, false);
             return;
         } catch (const ServerError& e) {
-            if (e.code == ErrCode::SessionNotFound) {
-                abort(nullptr, true);
+            if (e.code == ErrCode::SessionNotFound || e.code == ErrCode::FileChanged) {
+                abort(e.code == ErrCode::FileChanged ? std::current_exception() : nullptr, true);
             } else {
                 abort(std::current_exception(), false);
             }
@@ -573,11 +589,14 @@ void Download::finish_file(std::uint32_t id) {
 }
 
 // Stops every connection: shuts their sockets so none stays blocked.
-void Download::abort(std::exception_ptr fatal, bool session_lost) {
+void Download::abort(std::exception_ptr error, bool session_lost) {
     {
         const std::lock_guard lock{mu_};
-        if (fatal && !fatal_) {
-            fatal_ = std::move(fatal);
+        if (error) {
+            auto& destination = session_lost ? changed_ : fatal_;
+            if (!destination) {
+                destination = std::move(error);
+            }
         }
         session_lost_ = session_lost_ || session_lost;
         aborted_ = true;
@@ -626,6 +645,7 @@ void Download::reset() {
     session_lost_ = false;
     ack_claimed_ = false;
     last_error_ = nullptr;
+    changed_ = nullptr;
 }
 
 }  // namespace

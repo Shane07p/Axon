@@ -313,6 +313,8 @@ std::string_view to_string(ErrCode code) noexcept {
             return "BAD_RANGE";
         case ErrCode::Internal:
             return "INTERNAL";
+        case ErrCode::FileChanged:
+            return "FILE_CHANGED";
     }
     return "UNKNOWN_ERROR";
 }

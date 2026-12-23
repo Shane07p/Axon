@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include "axon/protocol/bytes.hpp"
 #include "axon/protocol/frame.hpp"
 #include "axon/storage/dataset.hpp"
+#include "axon/transfer/client.hpp"
 #include "axon/transfer/server.hpp"
 #include "test_servers.hpp"
 #include "test_util.hpp"
@@ -133,7 +135,8 @@ TEST_F(ServerTest, ServesListAndRangesUntilAck) {
     auto sock = connect();
     MessageReader reader;
     const auto ok = std::get<Ok>(ask(sock, reader, Get{.topic = "animals"}));
-    EXPECT_EQ(ok.files, Dataset::scan(dir_).find("animals")->files);
+    std::vector<std::string> warnings;
+    EXPECT_EQ(ok.files, axon::scan_topic(dir_ / "animals", warnings).files);
     ASSERT_TRUE(ok.files.has_value());
     ASSERT_EQ(ok.files.value().size(), 3u);
     ASSERT_EQ((*ok.files)[0].name, "big.bin");
@@ -584,16 +587,127 @@ TEST_F(ServerTest, RefusesRangesOutsideTheFiles) {
 
 TEST_F(ServerTest, ReportsFileThatShrankSinceTheScan) {
     start();
-    fs::resize_file(dir_ / "animals" / "big.bin", 10);
     auto sock = connect();
     MessageReader reader;
     (void)ask(sock, reader, Get{.topic = "animals"});
+    fs::resize_file(dir_ / "animals" / "big.bin", 10);
     send_message(sock, Req{{{.file_id = 0, .offset = 0, .length = big.size()}}});
-    (void)receive(sock, reader, 0, 0, 10);  // what is left is still sent
     const auto reply = reader.read(sock);
     ASSERT_TRUE(reply.has_value());
     ASSERT_TRUE(std::holds_alternative<Err>(*reply));
-    EXPECT_EQ(std::get<Err>(*reply).code, ErrCode::Internal);
+    EXPECT_EQ(std::get<Err>(*reply).code, ErrCode::FileChanged);
+}
+
+TEST_F(ServerTest, ReportsAFileDeletedSinceTheScanAsChanged) {
+    start();
+    auto sock = connect();
+    MessageReader reader;
+    (void)ask(sock, reader, Get{.topic = "animals"});
+    fs::remove(dir_ / "animals" / "big.bin");
+    EXPECT_EQ(expect_err(sock, Req{{{.file_id = 0, .offset = 0, .length = 10}}}).code, ErrCode::FileChanged);
+}
+
+TEST_F(ServerTest, SessionsOpenedDuringARescanWaitForIt) {
+    const auto path = dir_ / "slow" / "x";
+    write_file(path, "old");
+    start();
+    axon::test::rewrite_file(path, std::string(32'000'000, 'n'));  // long enough to hash for all to arrive
+    std::vector<std::jthread> clients;
+    for (int i = 0; i < 4; ++i) {
+        clients.emplace_back([this] {
+            auto sock = connect();
+            MessageReader reader;
+            const auto reply = ask(sock, reader, Get{.topic = "slow"});
+            ASSERT_TRUE(std::holds_alternative<Ok>(reply));
+            const auto& files = std::get<Ok>(reply).files;
+            ASSERT_TRUE(files.has_value());
+            EXPECT_EQ(files.value()[0].size, 32'000'000u);
+        });
+    }
+}
+
+TEST_F(ServerTest, RescansAreLimitedToOncePerTopicPerSecond) {
+    write_file(dir_ / "rate" / "x", "old");
+    start();
+    axon::test::rewrite_file(dir_ / "rate" / "x", "one");
+    auto first = connect();
+    MessageReader r1;
+    const auto one = std::get<Ok>(ask(first, r1, Get{.topic = "rate"}));
+    ASSERT_TRUE(one.files.has_value());
+    EXPECT_EQ(one.files.value()[0], axon::test::file_entry("x", "one"));
+    axon::test::rewrite_file(dir_ / "rate" / "x", "two");
+    auto limited = connect();
+    EXPECT_EQ(expect_err(limited, Get{.topic = "rate"}).code, ErrCode::FileChanged);
+    std::this_thread::sleep_for(1100ms);
+    auto later = connect();
+    MessageReader r2;
+    const auto two = std::get<Ok>(ask(later, r2, Get{.topic = "rate"}));
+    ASSERT_TRUE(two.files.has_value());
+    EXPECT_EQ(two.files.value()[0], axon::test::file_entry("x", "two"));
+}
+
+TEST_F(ServerTest, EditDuringARangeIsRejectedWhileAnotherSnapshotKeepsServing) {
+    const std::string old(16'000'000, 'a');
+    const std::string steady = pattern(4'000'000);
+    write_file(dir_ / "work" / "a", old);
+    write_file(dir_ / "work" / "b", steady);
+    start({.idle_timeout = 20s});  // `other` waits, unread, while TSan hashes 16 MB
+    auto changing = connect();
+    auto other = connect();
+    const int small = 65536;
+    ::setsockopt(changing.fd(), SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    ::setsockopt(other.fd(), SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    MessageReader rc;
+    MessageReader ro;
+    const auto first = std::get<Ok>(ask(changing, rc, Get{.topic = "work"}));
+    (void)ask(other, ro, Get{.topic = "work"});
+    std::atomic<unsigned> listings{0};
+    std::jthread catalog{[&](std::stop_token stop) {
+        try {
+            while (!stop.stop_requested()) {
+                EXPECT_EQ(axon::list_topics("127.0.0.1", server_->port(), 5s).size(), 2u);
+                ++listings;
+                std::this_thread::sleep_for(50ms);
+            }
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << e.what();
+        }
+    }};
+    send_message(changing, Req{{{.file_id = 0, .offset = 0, .length = old.size()}}});
+    send_message(other, Req{{{.file_id = 1, .offset = 0, .length = steady.size()}}});
+    auto got_other = receive(other, ro, 1, 0, max_data_len);
+    const auto first_frame = rc.read(changing);
+    ASSERT_TRUE(first_frame.has_value());
+    ASSERT_TRUE(std::holds_alternative<Data>(*first_frame));
+    std::size_t received = std::get<Data>(*first_frame).bytes.size();
+    axon::test::rewrite_file(dir_ / "work" / "a", std::string(old.size(), 'b'));
+    bool changed = false;
+    while (received < old.size()) {
+        const auto msg = rc.read(changing);
+        ASSERT_TRUE(msg.has_value());
+        if (const auto* err = std::get_if<Err>(&*msg)) {
+            EXPECT_EQ(err->code, ErrCode::FileChanged);
+            changed = true;
+            break;
+        }
+        received += std::get<Data>(*msg).bytes.size();
+    }
+    EXPECT_TRUE(changed) << "an edit after the range began must be checked after a read";
+    auto fresh = connect();
+    MessageReader rf;
+    const auto manifest = std::get<Ok>(ask(fresh, rf, Get{.topic = "work"}));
+    ASSERT_TRUE(first.files.has_value());
+    ASSERT_TRUE(manifest.files.has_value());
+    EXPECT_NE(first.files.value()[0].sha256, manifest.files.value()[0].sha256);
+    // The new manifest proves replacement happened before the older session drains.
+    got_other += receive(other, ro, 1, got_other.size(), steady.size() - got_other.size());
+    EXPECT_EQ(got_other.size(), steady.size());
+    EXPECT_TRUE(got_other == steady);
+    send_message(other, Ack{});
+    send_message(fresh, Req{{{.file_id = 0, .offset = 0, .length = 128}}});
+    EXPECT_EQ(receive(fresh, rf, 0, 0, 128), std::string(128, 'b'));
+    send_message(fresh, Ack{});
+    EXPECT_GT(listings.load(), 1u) << "LIST ran while snapshots were being refreshed";
 }
 
 // --- lifecycle ---

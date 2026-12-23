@@ -2,11 +2,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -18,6 +21,7 @@
 namespace {
 
 namespace fs = std::filesystem;
+using namespace std::chrono_literals;
 using axon::Dataset;
 using axon::proto::FileEntry;
 using axon::test::write_file;
@@ -66,6 +70,10 @@ TEST_F(DatasetTest, ScansTopicsWithSortedFilesSizesAndCrcs) {
         axon::test::file_entry("empty.bin", "")};
     EXPECT_EQ(animals.files, expected);
     EXPECT_EQ(animals.file_path(1), dir_ / "animals" / "b.txt");
+    ASSERT_EQ(animals.stamps.size(), animals.files.size());
+    for (std::size_t id = 0; id < animals.files.size(); ++id) {
+        EXPECT_EQ(animals.stamps[id], axon::File::open_read(animals.file_path(id)).stamp());
+    }
     EXPECT_TRUE(d.warnings().empty()) << all_warnings(d);
 }
 
@@ -90,6 +98,45 @@ TEST_F(DatasetTest, CrcCoversFilesLargerThanOneRead) {
     EXPECT_EQ(d.topics()[0].files[0].size, big.size());
     EXPECT_EQ(d.topics()[0].files[0].crc, crc_of(big));
     EXPECT_EQ(d.topics()[0].files[0].sha256, axon::test::file_entry("big.bin", big).sha256);
+}
+
+TEST_F(DatasetTest, RescanReadsOnlyFilesThatChanged) {
+    for (const auto* name : {"changed", "deleted", "same"}) {
+        write_file(dir_ / "t" / name, "old");
+    }
+    std::vector<std::string> warnings;
+    axon::Topic before = axon::scan_topic(dir_ / "t", warnings);
+    before.files[2].crc = 42;  // a wrong hash that only survives if "same" is not read again
+    axon::test::rewrite_file(dir_ / "t" / "changed", "new");
+    fs::remove(dir_ / "t" / "deleted");
+    write_file(dir_ / "t" / "added", "hello");
+
+    const axon::Topic after = axon::scan_topic(dir_ / "t", warnings, &before);
+    const std::vector<FileEntry> expected{axon::test::file_entry("added", "hello"),
+                                          axon::test::file_entry("changed", "new"), before.files[2]};
+    EXPECT_EQ(after.files, expected);
+    EXPECT_EQ(after.stamps[2], before.stamps[2]);
+    EXPECT_TRUE(warnings.empty());
+}
+
+TEST_F(DatasetTest, TopicWithAFileBeingWrittenIsSkipped) {
+    write_file(dir_ / "busy" / "log", "");
+    fs::resize_file(dir_ / "busy" / "log", 32'000'000);  // hundreds of reads: the writer gets its turn
+    write_file(dir_ / "quiet" / "a.txt", "a");
+    std::atomic<bool> writing = false;
+    const std::jthread writer{[&](const std::stop_token& stop) {
+        for (auto t = fs::file_time_type::clock::now(); !stop.stop_requested(); t += 1ms) {
+            fs::last_write_time(dir_ / "busy" / "log", t);
+            writing = true;
+        }
+    }};
+    while (!writing) {
+        std::this_thread::yield();
+    }
+    const auto d = Dataset::scan(dir_);
+    ASSERT_EQ(d.topics().size(), 1u);
+    EXPECT_EQ(d.topics()[0].name, "quiet");
+    EXPECT_TRUE(has_warning(d, "skipped topic busy: file changed while scanning")) << all_warnings(d);
 }
 
 TEST_F(DatasetTest, SkipsWhatItShouldNotServeAndSaysWhy) {
@@ -147,18 +194,6 @@ TEST_F(DatasetTest, EmptyTopicHasNoFiles) {
     const auto d = Dataset::scan(dir_);
     ASSERT_EQ(d.topics().size(), 1u);
     EXPECT_TRUE(d.topics()[0].files.empty());
-}
-
-TEST_F(DatasetTest, FindIsExactAndCaseSensitive) {
-    fs::create_directories(dir_ / "animals");
-    fs::create_directories(dir_ / "plants");
-    const auto d = Dataset::scan(dir_);
-    ASSERT_NE(d.find("animals"), nullptr);
-    EXPECT_EQ(d.find("animals")->name, "animals");
-    EXPECT_NE(d.find("plants"), nullptr);
-    EXPECT_EQ(d.find("Animals"), nullptr);
-    EXPECT_EQ(d.find("anim"), nullptr);
-    EXPECT_EQ(d.find("zebras"), nullptr);
 }
 
 TEST_F(DatasetTest, UnusableRootThrows) {

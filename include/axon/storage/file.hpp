@@ -9,6 +9,13 @@
 
 namespace axon {
 
+struct FileStamp {
+    std::uint64_t size = 0;
+    std::int64_t seconds = 0;
+    std::int64_t nanoseconds = 0;
+    bool operator==(const FileStamp&) const = default;
+};
+
 // An open regular file with positional reads and writes. Closes itself when
 // destroyed; move-only. Errors throw std::system_error naming the path,
 // including opening anything but a regular file (directory, FIFO, device)
@@ -31,6 +38,7 @@ public:
     void write_at(std::span<const std::byte> data, std::uint64_t offset);
 
     [[nodiscard]] std::uint64_t size() const;
+    [[nodiscard]] FileStamp stamp() const;
     void truncate(std::uint64_t length);
     void sync() const;  // make file contents durable before saving their checkpoint
 

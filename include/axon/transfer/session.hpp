@@ -23,7 +23,7 @@ class Session {
 public:
     using Clock = std::chrono::steady_clock;
 
-    Session(std::uint64_t id, const Topic& topic);
+    Session(std::uint64_t id, std::shared_ptr<const Topic> topic);
 
     [[nodiscard]] std::uint64_t id() const noexcept { return id_; }
     [[nodiscard]] const Topic& topic() const noexcept { return *topic_; }
@@ -44,7 +44,7 @@ public:
 
 private:
     const std::uint64_t id_;
-    const Topic* topic_;
+    const std::shared_ptr<const Topic> topic_;
     std::uint64_t total_bytes_ = 0;  // set once in the constructor
     const Clock::time_point started_ = Clock::now();
     mutable std::mutex mu_;
@@ -60,7 +60,7 @@ public:
     explicit SessionTable(std::chrono::milliseconds idle_ttl) : ttl_{idle_ttl} {}
 
     // A new session with a random, unguessable, non-zero id.
-    [[nodiscard]] std::shared_ptr<Session> create(const Topic& topic);
+    [[nodiscard]] std::shared_ptr<Session> create(std::shared_ptr<const Topic> topic);
 
     // nullptr if the id is unknown, finished or expired.
     [[nodiscard]] std::shared_ptr<Session> find(std::uint64_t id);

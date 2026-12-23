@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sys/socket.h>
+
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -71,6 +73,7 @@ public:
 
     explicit FakeServer(std::function<void(Socket&)> script)
         : FakeServer([s = std::move(script)](Socket& sock, int) { s(sock); }, 1) {}
+    ~FakeServer() { ::shutdown(listener_.fd(), SHUT_RDWR); }  // wake accept if a failed client stopped early
     FakeServer(const FakeServer&) = delete;
     FakeServer& operator=(const FakeServer&) = delete;
 

@@ -242,6 +242,19 @@ CLIENT_PID=
 [[ $rc == 0 ]] || fail "client exited with $rc after the server restarted"
 check_restart "$OUT" "server restart"
 grep -q "new session" "$WORK/server.log" || fail "restarted server never opened a session"
+
+# A same-size edit during a live topic download must refresh just the changed file.
+OUT=$WORK/out-file-changed
+start_fetch "$OUT"
+pause_halfway "$OUT"
+head -c 4096 /dev/urandom > "$DATA/restart/f1023.bin"
+kill -CONT "$SERVER_PID"
+rc=0
+wait "$CLIENT_PID" || rc=$?
+CLIENT_PID=
+[[ $rc == 0 ]] || fail "client exited with $rc after a same-size edit"
+check_restart "$OUT" "file changed"
+grep -q "FILE_CHANGED" "$WORK/client.log" || fail "file edit never triggered session recovery"
 stop_server
 
 echo "PASS ($cuts injected cuts survived)"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -68,6 +69,13 @@ inline void write_file(const std::filesystem::path& path, std::string_view conte
     std::filesystem::create_directories(path.parent_path());
     std::ofstream{path, std::ios::binary}.write(content.data(),
                                                 static_cast<std::streamsize>(content.size()));
+}
+
+inline void rewrite_file(const std::filesystem::path& path, std::string_view content) {
+    const auto before = std::filesystem::last_write_time(path);
+    write_file(path, content);
+    // Give rapid edits distinct timestamps even on a filesystem with a coarse clock.
+    std::filesystem::last_write_time(path, before + std::chrono::seconds{1});
 }
 
 }  // namespace axon::test
