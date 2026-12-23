@@ -45,4 +45,27 @@ TEST(Crc32, PiecesGiveTheSameResultAsOneCall) {
     }
 }
 
+TEST(Crc32, CombineMatchesTheConcatenationAtEverySplit) {
+    const std::string_view text = "The quick brown fox jumps over the lazy dog";
+    for (std::size_t cut = 0; cut <= text.size(); ++cut) {
+        EXPECT_EQ(axon::crc32_combine(crc_of(text.substr(0, cut)), crc_of(text.substr(cut)), text.size() - cut),
+                  crc_of(text))
+            << "split at " << cut;
+    }
+}
+
+TEST(Crc32, CombineHandlesLongParts) {
+    const std::string a(3'000'000, 'a');
+    const std::string b(8 * 1024 * 1024 + 1, 'b');
+    EXPECT_EQ(axon::crc32_combine(crc_of(a), crc_of(b), b.size()), crc_of(a + b));
+    // 6 GB of zeros, doubling 6000 bytes 20 times; the value is from zlib.
+    std::uint32_t zeros = crc_of(std::string(6000, '\0'));
+    std::uint64_t length = 6000;
+    for (int i = 0; i < 20; ++i, length *= 2) {
+        zeros = axon::crc32_combine(zeros, zeros, length);
+    }
+    EXPECT_EQ(length, 6'291'456'000u);
+    EXPECT_EQ(zeros, 0xDBAD5CFDu);
+}
+
 }  // namespace

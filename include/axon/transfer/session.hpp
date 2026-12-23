@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -32,8 +33,7 @@ public:
     void connected();
 
     // Records that bytes [offset, offset + length) of `file_id` were sent, and
-    // how many of them had been sent before. Uses a per-file high-water mark,
-    // which is exact while each file is requested front to back.
+    // how many of them had been sent before.
     void record_sent(std::uint32_t file_id, std::uint64_t offset, std::uint64_t length);
 
     [[nodiscard]] SessionStats stats() const;
@@ -48,8 +48,9 @@ private:
     std::uint64_t total_bytes_ = 0;  // set once in the constructor
     const Clock::time_point started_ = Clock::now();
     mutable std::mutex mu_;
-    std::vector<std::uint64_t> max_sent_;  // per file, guarded by mu_
-    SessionStats stats_;                   // guarded by mu_
+    // What was sent of each file: disjoint ranges, start to end. Guarded by mu_.
+    std::vector<std::map<std::uint64_t, std::uint64_t>> sent_;
+    SessionStats stats_;  // guarded by mu_
     Clock::time_point last_active_ = started_;
 };
 

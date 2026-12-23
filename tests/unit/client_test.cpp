@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -35,6 +36,8 @@ using namespace axon::proto;
 using namespace std::chrono_literals;
 using axon::FetchStats;
 using axon::Socket;
+using axon::detail::Chunk;
+using axon::detail::chunk_size;
 using axon::test::FakeServer;
 using axon::test::LiveServer;
 using axon::test::write_file;
@@ -779,7 +782,7 @@ TEST_F(FetchTest, CorruptFileIsRejectedAndNotKept) {
         << "neither x.txt nor its .part may remain";
     const auto saved = axon::detail::load_checkpoint(out() / "t" / ".axon-state");
     ASSERT_EQ(saved.size(), 1u);
-    EXPECT_EQ(saved[0].have, 0u) << "all its bytes arrived, but it is not finished";
+    EXPECT_FALSE(saved[0].done) << "all its bytes arrived, but it is not finished";
 }
 
 TEST_F(FetchTest, DataAtTheWrongOffsetIsAProtocolError) {
@@ -849,9 +852,8 @@ TEST_F(FetchTest, RerunResumesTheCheckpointSavedOnFailure) {
     const auto state = out() / "t" / ".axon-state";
     const auto saved = axon::detail::load_checkpoint(state);
     ASSERT_EQ(saved.size(), 2u);
-    EXPECT_EQ(saved[0].have, 4u);
-    EXPECT_EQ(saved[1].have, 600u);
-    EXPECT_EQ(saved[1].have_crc, crc_of(std::string_view{content[1]}.substr(0, 600)));
+    EXPECT_TRUE(saved[0].done);
+    EXPECT_EQ(saved[1].chunks, (std::vector<Chunk>{{600, crc_of(std::string_view{content[1]}.substr(0, 600))}}));
     std::vector<Range> asked;
     {
         const FakeServer server{[&](Socket& sock) {
@@ -872,11 +874,119 @@ TEST_F(FetchTest, RerunResumesTheCheckpointSavedOnFailure) {
     EXPECT_FALSE(fs::exists(state));
 }
 
+// Two chunks, the second one short; no part of it looks like another.
+std::string two_chunks() {
+    std::string s(chunk_size + 100'000, '\0');
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        s[i] = static_cast<char>((i ^ (i >> 8) * 31 ^ (i >> 16) * 17) % 256);
+    }
+    return s;
+}
+
+TEST_F(FetchTest, ConnectionsShareALargeFileAndResumeItsChunks) {
+    const std::string content = two_chunks();
+    const std::vector<FileEntry> files{{"x", content.size(), crc_of(content)}};
+    std::mutex mu;
+    std::vector<Range> asked;  // guarded by mu
+    std::atomic<bool> second_chunk_asked = false;
+    {
+        const FakeServer server{[&](Socket& sock, int) {
+            MessageReader reader;
+            const auto get = std::get<Get>(*reader.read(sock));
+            send_message(sock, Ok{.session_id = 5, .files = get.want_list ? std::optional{files} : std::nullopt});
+            while (const auto msg = reader.read(sock)) {
+                if (std::holds_alternative<Ack>(*msg)) {
+                    return;
+                }
+                const Range r = std::get<Req>(*msg).ranges.at(0);
+                {
+                    const std::lock_guard lock{mu};
+                    asked.push_back(r);
+                }
+                if (r.offset == 0) {  // the first chunk: two frames, then a cut in the third
+                    for (int ms = 0; ms < 5000 && !second_chunk_asked; ++ms) {
+                        std::this_thread::sleep_for(1ms);
+                    }
+                    EXPECT_TRUE(second_chunk_asked) << "the other connection must not wait for this one";
+                    send_frames(sock, content, 0, 2);
+                    const Data third{.offset = 2 * max_data_len,
+                                     .bytes = bytes(content).subspan(2 * max_data_len, max_data_len)};
+                    send_truncated(sock, third, data_header_len + 1000);
+                    return;
+                }
+                second_chunk_asked = second_chunk_asked || r.offset == chunk_size;
+                send_frames(sock, std::string_view{content}.substr(0, r.offset + r.length), r.offset, 200);
+            }
+        }, 3};
+        const FetchStats stats = axon::fetch({.host = "127.0.0.1", .port = server.port(), .topic = "t",
+                                              .output = out(), .connections = 2, .timeout = 10s,
+                                              .retry = {.first_delay = 1ms, .max_delay = 1ms}});
+        EXPECT_EQ(stats.received, content.size()) << "no byte came twice";
+    }
+    std::ranges::sort(asked, {}, &Range::offset);
+    const std::uint64_t got = 2 * max_data_len + 1000;
+    EXPECT_EQ(asked, (std::vector<Range>{{.file_id = 0, .offset = 0, .length = chunk_size},
+                                         {.file_id = 0, .offset = got, .length = chunk_size - got},
+                                         {.file_id = 0, .offset = chunk_size, .length = 100'000}}));
+    EXPECT_TRUE(read_file(out() / "t" / "x") == content);
+}
+
+TEST_F(FetchTest, RerunResumesEachChunkFromTheCheckpoint) {
+    const std::string content = two_chunks();
+    const std::string_view view = content;
+    const FileEntry entry{"x", content.size(), crc_of(content)};
+    std::string part = content;  // the first chunk has 1000 bytes, the second is complete
+    std::fill(part.begin() + 1000, part.begin() + chunk_size, '?');
+    write_file(axon::temp_path(out() / "t", "x"), part);
+    axon::detail::save_checkpoint(
+        out() / "t" / ".axon-state",
+        std::vector<axon::detail::Saved>{
+            {entry, false, {{1000, crc_of(view.substr(0, 1000))}, {100'000, crc_of(view.substr(chunk_size))}}}});
+    std::vector<Range> asked;
+    {
+        const FakeServer server{[&](Socket& sock) {
+            MessageReader reader;
+            (void)reader.read(sock);
+            send_message(sock, Ok{.session_id = 8, .files = std::vector<FileEntry>{entry}});
+            asked = std::get<Req>(*reader.read(sock)).ranges;
+            send_frames(sock, view.substr(0, chunk_size), 1000, 200);
+            (void)reader.read(sock);
+        }};
+        EXPECT_EQ(fetch_from(server.port(), "t").kept, 101'000u);
+    }
+    EXPECT_EQ(asked, (std::vector<Range>{{.file_id = 0, .offset = 1000, .length = chunk_size - 1000}}));
+    EXPECT_TRUE(read_file(out() / "t" / "x") == content);
+}
+
+// Killed after the last byte arrived but before the file got its name.
+TEST_F(FetchTest, ReceivedButUnfinishedFileIsFinishedWithoutARequest) {
+    const FileEntry entry = file_entry("x", "abcdef");
+    write_file(axon::temp_path(out() / "t", "x"), "abcdef");
+    axon::detail::save_checkpoint(out() / "t" / ".axon-state",
+                                  std::vector<axon::detail::Saved>{{entry, false, {{6, entry.crc}}}});
+    {
+        const FakeServer server{[&](Socket& sock) {
+            MessageReader reader;
+            (void)reader.read(sock);
+            send_message(sock, Ok{.session_id = 8, .files = std::vector<FileEntry>{entry}});
+            EXPECT_TRUE(std::holds_alternative<Ack>(*reader.read(sock)));
+        }};
+        EXPECT_EQ(fetch_from(server.port(), "t").received, 0u);
+    }
+    EXPECT_EQ(read_file(out() / "t" / "x"), "abcdef");
+}
+
+TEST_F(FetchTest, AbsurdFileSizesAreRefused) {
+    const FakeServer server = serve_one_file({"x", std::uint64_t{1} << 60, 0}, {.file_id = 0});
+    EXPECT_THROW((void)fetch_from(server.port(), "t"), axon::ProtocolError);
+    EXPECT_FALSE(fs::exists(out() / "t"));
+}
+
 TEST_F(FetchTest, CheckpointBehindTheTemporaryFileDiscardsTheUnsavedTail) {
     const std::string content = patterned(1000);
     const FileEntry entry = file_entry("x", content);
     write_file(axon::temp_path(out() / "t", "x"), content.substr(0, 600) + std::string(600, '?'));
-    const std::vector<axon::detail::Saved> saved{{entry, 600, crc_of(content.substr(0, 600))}};
+    const std::vector<axon::detail::Saved> saved{{entry, false, {{600, crc_of(content.substr(0, 600))}}}};
     axon::detail::save_checkpoint(out() / "t" / ".axon-state", saved);
     std::uint64_t offset = 0;
     {
@@ -906,7 +1016,10 @@ TEST_F(FetchTest, InvalidOrUnusableSavedFilesStartOver) {
         if (kind == 1) {
             old.sha256[0] ^= std::byte{1};  // same name, size and CRC, different identity
         }
-        const std::vector<axon::detail::Saved> saved{{old, kind >= 4 ? 6u : 3u, crc_of("abc")}};
+        std::vector<axon::detail::Saved> saved{{old, true, {}}};
+        if (kind < 4) {
+            saved = {{old, false, {{3, crc_of("abc")}}}};
+        }
         axon::detail::save_checkpoint(dir / ".axon-state", saved);
         if (kind == 0) {
             write_file(dir / ".axon-state", "damaged");
@@ -962,7 +1075,7 @@ TEST_F(FetchTest, CheckpointIsPublishedOncePerSecondWhileTheDownloadIsRunning) {
     }
     EXPECT_FALSE(too_early);
     ASSERT_EQ(during.size(), 1u);
-    EXPECT_EQ(during[0], (axon::detail::Saved{entry, 3, crc_of("abc")}));
+    EXPECT_EQ(during[0], (axon::detail::Saved{entry, false, {{3, crc_of("abc")}}}));
     EXPECT_FALSE(fs::exists(out() / "t" / ".axon-state"));
 }
 
@@ -989,7 +1102,7 @@ TEST_F(FetchTest, SameSizeEditBetweenFetchesUsesTheNewContent) {
 TEST_F(FetchTest, ChangedCompletedCheckpointFileIsNotSkipped) {
     write_file(data() / "t" / "x", "before");
     write_file(out() / "t" / "x", "before");
-    const std::vector<axon::detail::Saved> saved{{file_entry("x", "before"), 6, crc_of("before")}};
+    const std::vector<axon::detail::Saved> saved{{file_entry("x", "before"), true, {}}};
     axon::detail::save_checkpoint(out() / "t" / ".axon-state", saved);
     LiveServer server{data()};
     axon::test::rewrite_file(data() / "t" / "x", "AFTER!");

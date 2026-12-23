@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -9,10 +10,28 @@
 
 namespace axon::detail {
 
+// Files are fetched, and their progress is saved, in chunks of this size. The
+// last chunk is shorter; an empty file has one empty chunk.
+inline constexpr std::uint64_t chunk_size = 8 * 1024 * 1024;
+
+constexpr std::uint64_t chunk_count(std::uint64_t file_size) {
+    return file_size == 0 ? 1 : (file_size - 1) / chunk_size + 1;
+}
+
+constexpr std::uint64_t chunk_length(std::uint64_t file_size, std::uint64_t index) {
+    return std::min(chunk_size, file_size - index * chunk_size);
+}
+
+struct Chunk {
+    std::uint64_t got = 0;  // bytes received, from the start of the chunk
+    std::uint32_t crc = 0;  // CRC-32 of those bytes
+    bool operator==(const Chunk&) const = default;
+};
+
 struct Saved {
     proto::FileEntry entry{};
-    std::uint64_t have = 0;
-    std::uint32_t have_crc = 0;
+    bool done = false;            // checked and renamed into place
+    std::vector<Chunk> chunks{};  // empty once done
     bool operator==(const Saved&) const = default;
 };
 

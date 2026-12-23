@@ -71,11 +71,12 @@ struct FetchStats {
 // complete. Other files in the folder are left alone.
 //
 // With connections > 1, that many connections share one session and take
-// files from a common queue, a batch at a time.
+// chunks from a common queue, a batch at a time: a small file is one chunk, a
+// large one is split, so its chunks may arrive in any order.
 //
-// A connection lost part-way is resumed: its unfinished files go back to the
+// A connection lost part-way is resumed: its unfinished chunks go back to the
 // front of the queue (another connection may take them at once), and it
-// reconnects with backoff and rejoins the session. Every file continues from
+// reconnects with backoff and rejoins the session. Every chunk continues from
 // the exact byte it has. If the server no longer knows the session (it was
 // restarted, say), a new session is opened, and every file whose name, size
 // and hashes are unchanged keeps what was already downloaded; the others start

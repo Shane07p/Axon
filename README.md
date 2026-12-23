@@ -7,9 +7,9 @@ several TCP connections into one download, and if one is cut the others keep
 going and the transfer resumes from the exact byte.
 
 > Status: work in progress. `axon serve`, `axon list` and `axon fetch` work;
-> a download can use several connections and survives dropped ones, server
-> restarts, client restarts and files changed during a transfer. Next: parallel
-> chunks for large files.
+> a download can use several connections, also for a single large file, and
+> survives dropped ones, server restarts, client restarts and files changed
+> during a transfer. Next: limits that protect the server.
 
 ## Run
 
@@ -42,13 +42,14 @@ Each file is downloaded to a hidden temporary file, checked against the CRC-32
 the server announced, and only then renamed to its real name, so a file you
 see is always complete. Other files in the folder are left alone.
 
-`--connections N` shares the download over N connections, which take files
-from a common queue a batch at a time. On loopback (8 cores) 400 files of
-100 KB went from 157 MB/s with one connection to 541 MB/s with eight.
+`--connections N` shares the download over N connections, which take work from
+a common queue a batch at a time: small files whole, larger ones in chunks of
+8 MiB. On loopback (8 cores) one connection against eight: 323 and 1389 MB/s
+for 400 files of 100 KB, 345 and 873 MB/s for a single file of 1 GB.
 
-If a connection drops, its unfinished files go back to the queue (another
+If a connection drops, its unfinished chunks go back to the queue (another
 connection may take them over at once), and it reconnects with backoff and
-rejoins the session; every file continues from the exact byte it has. To see
+rejoins the session; every chunk continues from the exact byte it has. To see
 it, make the server cut connections on purpose:
 
 ```sh
@@ -68,7 +69,8 @@ on the server start over. The checkpoint is removed when the download succeeds.
 The file names `.axon-state` and `.axon-state.tmp` are reserved for this metadata.
 Protocol version 2 uses SHA-256 to identify files across sessions and checkpoints;
 CRC-32 still verifies transferred bytes. Upgrade the client and server together.
-Version 1 checkpoints are ignored, so the first fetch after upgrading starts fresh.
+Checkpoints of older versions are ignored, so the first fetch after upgrading
+starts fresh.
 
 Files may change while the server runs. It compares each file's size and
 modification time with its last scan when a download starts and after every read,

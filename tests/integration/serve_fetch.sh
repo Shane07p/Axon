@@ -169,7 +169,7 @@ head -c 67108864 /dev/urandom > "$DATA/restart/large.bin"
 start_server
 
 start_fetch() {
-    "$AXON" fetch "$SERVER" restart --output "$1" --connections 1 > "$WORK/client.log" 2>&1 &
+    "$AXON" fetch "$SERVER" restart --output "$1" --connections "${2:-1}" > "$WORK/client.log" 2>&1 &
     CLIENT_PID=$!
 }
 
@@ -182,7 +182,8 @@ pause_halfway() {
             return
         fi
         for part in "$dir/restart"/.axon-*.part; do
-            size=$(stat -c %s "$part" 2> /dev/null || echo 0)
+            # Allocated, not apparent, size: parallel chunks leave holes until they arrive.
+            size=$(($(stat -c %b "$part" 2> /dev/null || echo 0) * 512))
             if ((size >= 33554432 && size < 67108864)); then
                 kill -STOP "$SERVER_PID"
                 return
@@ -200,7 +201,7 @@ check_restart() {
 }
 
 OUT=$WORK/out-client-restart
-start_fetch "$OUT"
+start_fetch "$OUT" 4  # four connections share the one file
 pause_halfway "$OUT"
 sleep 1.1  # cross the checkpoint interval before allowing the next DATA bytes
 kill -CONT "$SERVER_PID"
@@ -218,7 +219,7 @@ wait "$CLIENT_PID" 2> /dev/null || rc=$?
 CLIENT_PID=
 [[ $rc == 137 ]] || fail "client kill returned $rc, expected 137"
 kill -CONT "$SERVER_PID"
-"$AXON" fetch "$SERVER" restart --output "$OUT" --connections 1 > "$WORK/client.log" 2>&1 ||
+"$AXON" fetch "$SERVER" restart --output "$OUT" --connections 4 > "$WORK/client.log" 2>&1 ||
     fail "restarted client failed"
 check_restart "$OUT" "client restart"
 stop_server

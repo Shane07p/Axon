@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <iterator>
 #include <utility>
 
 #include "axon/log.hpp"
@@ -25,7 +26,7 @@ std::uint64_t random_id() {
 }  // namespace
 
 Session::Session(std::uint64_t id, std::shared_ptr<const Topic> topic)
-    : id_{id}, topic_{std::move(topic)}, max_sent_(topic_->files.size(), 0) {
+    : id_{id}, topic_{std::move(topic)}, sent_(topic_->files.size()) {
     for (const auto& f : topic_->files) {
         total_bytes_ += f.size;
     }
@@ -33,11 +34,7 @@ Session::Session(std::uint64_t id, std::shared_ptr<const Topic> topic)
 
 std::uint64_t Session::bytes_left() const {
     const std::lock_guard lock{mu_};
-    std::uint64_t sent = 0;
-    for (const std::uint64_t high : max_sent_) {
-        sent += high;
-    }
-    return total_bytes_ - sent;
+    return total_bytes_ - (stats_.payload - stats_.redundant);
 }
 
 void Session::connected() {
@@ -48,11 +45,22 @@ void Session::connected() {
 
 void Session::record_sent(std::uint32_t file_id, std::uint64_t offset, std::uint64_t length) {
     const std::lock_guard lock{mu_};
-    std::uint64_t& high = max_sent_.at(file_id);
-    const std::uint64_t end = offset + length;
+    auto& sent = sent_.at(file_id);
+    std::uint64_t begin = offset;
+    std::uint64_t end = offset + length;
     stats_.payload += length;
-    stats_.redundant += high > offset ? std::min(high, end) - offset : 0;
-    high = std::max(high, end);
+    // Merge the new range with every earlier one it overlaps or touches.
+    auto it = sent.upper_bound(begin);
+    if (it != sent.begin() && std::prev(it)->second >= begin) {
+        --it;
+    }
+    while (it != sent.end() && it->first <= end) {
+        stats_.redundant += std::min(it->second, offset + length) - std::max(it->first, offset);
+        begin = std::min(begin, it->first);
+        end = std::max(end, it->second);
+        it = sent.erase(it);
+    }
+    sent.emplace_hint(it, begin, end);
     last_active_ = Clock::now();
 }
 

@@ -16,6 +16,16 @@
 namespace axon::detail {
 namespace fs = std::filesystem;
 
+namespace {
+
+constexpr std::uint16_t format_version = 3;  // also change it if chunk_size changes
+
+// A finished file with a one-byte name: name (2 + 1), size (8), CRC-32 (4),
+// SHA-256 (32), done (1).
+constexpr std::size_t min_record = 2 + 1 + 8 + 4 + 32 + 1;
+
+}  // namespace
+
 std::vector<Saved> load_checkpoint(const fs::path& file) {
     try {
         const File in = File::open_read(file);
@@ -33,11 +43,11 @@ std::vector<Saved> load_checkpoint(const fs::path& file) {
             return {};
         }
         ByteReader r{body};
-        if (r.get_u32() != proto::tag("AXST") || r.get_u16() != 2) {
+        if (r.get_u32() != proto::tag("AXST") || r.get_u16() != format_version) {
             return {};
         }
         const auto count = r.get_u32();
-        if (count > r.remaining() / 59) {  // shortest record, including the 32-byte identity
+        if (count > r.remaining() / min_record) {
             return {};
         }
         std::vector<Saved> saved;
@@ -51,10 +61,13 @@ std::vector<Saved> load_checkpoint(const fs::path& file) {
             Saved& s = saved.emplace_back();
             s.entry = {std::string{name}, r.get_u64(), r.get_u32()};
             std::ranges::copy(r.get_bytes(s.entry.sha256.size()), s.entry.sha256.begin());
-            s.have = r.get_u64();
-            s.have_crc = r.get_u32();
-            if (s.have > s.entry.size) {
-                return {};
+            s.done = r.get_u8() != 0;
+            const std::uint64_t chunks = s.done ? 0 : chunk_count(s.entry.size);
+            for (std::uint64_t c = 0; c < chunks; ++c) {  // too many simply run out of input
+                s.chunks.push_back({r.get_u64(), r.get_u32()});
+                if (s.chunks.back().got > chunk_length(s.entry.size, c)) {
+                    return {};
+                }
             }
         }
         r.expect_end();
@@ -69,15 +82,18 @@ std::vector<Saved> load_checkpoint(const fs::path& file) {
 void save_checkpoint(const fs::path& file, std::span<const Saved> files) {
     ByteWriter w;
     w.put_u32(proto::tag("AXST"));
-    w.put_u16(2);
+    w.put_u16(format_version);
     w.put_u32(static_cast<std::uint32_t>(files.size()));
     for (const Saved& s : files) {
         w.put_str(s.entry.name);
         w.put_u64(s.entry.size);
         w.put_u32(s.entry.crc);
         w.put_bytes(s.entry.sha256);
-        w.put_u64(s.have);
-        w.put_u32(s.have_crc);
+        w.put_u8(static_cast<std::uint8_t>(s.done));
+        for (const Chunk& chunk : s.chunks) {  // their number follows from the file size
+            w.put_u64(chunk.got);
+            w.put_u32(chunk.crc);
+        }
     }
     w.put_u32(crc32_update(0, w.view()));
     const fs::path tmp = file.string() + ".tmp";

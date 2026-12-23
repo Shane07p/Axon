@@ -31,6 +31,9 @@ namespace fs = std::filesystem;
 using namespace proto;
 using Clock = std::chrono::steady_clock;
 
+// Bounds the memory a server can make us use by announcing huge files (64 TiB).
+constexpr std::uint64_t max_chunks = 8 * 1024 * 1024;
+
 // Server-supplied text is shown in a terminal: drop control characters so it
 // cannot carry escape sequences.
 std::string printable(std::string_view s) {
@@ -91,19 +94,22 @@ private:
     int failures_ = 0;
 };
 
-enum class FileState { Todo, Busy, Done };
-
 struct FileProgress {
-    FileState state = FileState::Todo;  // guarded by Download::mu_
-    // Changed only by the connection holding the file Busy, under mu_ so that
-    // checkpoint() may read them; that connection may read them without it.
-    std::uint64_t got = 0;  // bytes in the temporary file
-    std::uint32_t crc = 0;  // CRC-32 of those bytes
-    File part{};            // stays open while the file is unfinished; not used by checkpoint()
+    // Guarded by Download::mu_, except that the connection holding a chunk may
+    // read its fields without the lock (only it changes them).
+    std::vector<detail::Chunk> chunks{};
+    std::size_t left = 0;  // chunks still to finish
+    bool done = false;     // checked and renamed into place
+};
+
+// What connections take from the queue: a chunk of a file.
+struct Task {
+    std::uint32_t file = 0;
+    std::uint32_t chunk = 0;
 };
 
 // One download: a session shared by several connections, each on its own
-// thread, taking files from a common queue.
+// thread, taking chunks of files from a common queue.
 class Download {
 public:
     explicit Download(const FetchRequest& req)
@@ -126,14 +132,13 @@ private:
     Link connect(const Get& get);
     void work(Link first);
     void worker(std::size_t index, std::optional<Link> link);
-    void serve_files(Link& link, std::vector<std::uint32_t>& mine, std::uint64_t& received);
-    void receive_rest(Link& link, std::uint32_t id, std::uint64_t& received,
-                      std::vector<std::byte>& buf);
+    void take_chunks(Link& link, std::vector<Task>& mine, std::uint64_t& received);
+    void receive_chunk(Link& link, Task task, std::uint64_t& received, std::vector<std::byte>& buf);
+    void finish_chunk(Task task);
 
     // Queue operations, all under mu_.
-    std::vector<std::uint32_t> claim(bool& send_ack);
-    void give_back(std::vector<std::uint32_t>& ids);
-    void finish_file(std::uint32_t id);
+    std::vector<Task> claim(bool& send_ack);
+    void give_back(std::vector<Task>& tasks);
     void abort(std::exception_ptr error, bool session_lost);
     bool is_aborted();
     bool all_done();
@@ -142,6 +147,13 @@ private:
     // Tells the server how many connections share the download.
     std::uint16_t connections_hint() const {
         return static_cast<std::uint16_t>(std::min<std::size_t>(req_.connections, 0xFFFF));
+    }
+    // The bytes of a chunk that are still missing.
+    Range missing(Task task) const {
+        const std::uint64_t got = progress_[task.file].chunks[task.chunk].got;
+        return {.file_id = task.file,
+                .offset = task.chunk * detail::chunk_size + got,
+                .length = detail::chunk_length(files_[task.file].size, task.chunk) - got};
     }
     void track(Socket* sock, bool live);
     void reset();
@@ -160,9 +172,9 @@ private:
 
     std::mutex mu_;
     std::condition_variable cv_;
-    std::vector<FileProgress> progress_;  // states guarded by mu_; see FileProgress
-    std::deque<std::uint32_t> todo_;      // guarded by mu_
-    std::size_t done_ = 0;                // guarded by mu_
+    std::vector<FileProgress> progress_;  // by file id; see FileProgress
+    std::deque<Task> todo_;               // guarded by mu_
+    std::size_t done_ = 0;                // files, guarded by mu_
     std::vector<Socket*> live_;           // guarded by mu_: sockets to shut on abort
     bool aborted_ = false;                // guarded by mu_
     bool session_lost_ = false;           // guarded by mu_
@@ -224,17 +236,20 @@ FetchStats Download::run() {
 }
 
 void Download::restore() {
-    for (const detail::Saved& s : detail::load_checkpoint(dir_ / ".axon-state")) {
+    for (detail::Saved& s : detail::load_checkpoint(dir_ / ".axon-state")) {
         files_.push_back(s.entry);
         FileProgress& p = progress_.emplace_back();
         try {
-            const bool done = s.have == s.entry.size;
-            const auto path = done ? dir_ / s.entry.name : temp_path(dir_, s.entry.name);
-            const auto size = File::open_read(path).size();
-            if ((done && size == s.entry.size) || (!done && s.have > 0 && size >= s.have)) {
-                p.state = done ? FileState::Done : FileState::Todo;
-                p.got = s.have;
-                p.crc = s.have_crc;
+            if (s.done) {
+                p.done = File::open_read(dir_ / s.entry.name).size() == s.entry.size;
+                continue;
+            }
+            std::uint64_t end = 0;  // of the bytes the checkpoint vouches for
+            for (std::size_t i = 0; i < s.chunks.size(); ++i) {
+                end = s.chunks[i].got > 0 ? i * detail::chunk_size + s.chunks[i].got : end;
+            }
+            if (File::open_read(temp_path(dir_, s.entry.name)).size() >= end) {
+                p.chunks = std::move(s.chunks);
             }
         } catch (const std::system_error&) {  // missing or unusable data starts over
         }
@@ -247,15 +262,12 @@ void Download::checkpoint(bool force) {
     std::vector<detail::Saved> saved;
     {
         const std::lock_guard lock{mu_};
-        if (!force && (saving_ || Clock::now() - last_save_ < std::chrono::seconds{1})) {
+        if (!force && (saving_ || done_ == files_.size() || Clock::now() - last_save_ < std::chrono::seconds{1})) {
             return;
         }
         saving_ = true;
         for (std::size_t id = 0; id < files_.size(); ++id) {
-            const FileProgress& p = progress_[id];
-            // Complete means checked and renamed, not just received.
-            const bool pending = p.got == files_[id].size && p.state != FileState::Done;
-            saved.push_back({files_[id], pending ? 0 : p.got, pending ? 0 : p.crc});
+            saved.push_back({files_[id], progress_[id].done, progress_[id].chunks});
         }
     }
     detail::save_checkpoint(dir_ / ".axon-state", saved);
@@ -284,10 +296,15 @@ Download::Link Download::open_session() {
             if (ok == nullptr || !ok->files) {
                 protocol_error("expected OK with the file list");
             }
+            std::uint64_t chunks = 0;  // cannot overflow: a list has far fewer than 2^20 files
             for (const FileEntry& f : *ok->files) {
                 if (f.name == ".axon-state" || f.name == ".axon-state.tmp") {
                     protocol_error("file name is reserved for download checkpoints");
                 }
+                chunks += detail::chunk_count(f.size);
+            }
+            if (chunks > max_chunks) {
+                protocol_error("the topic is too large");
             }
             session_ = ok->session_id;
             fs::create_directories(dir_);
@@ -320,8 +337,7 @@ void Download::adopt(const std::vector<FileEntry>& files) {
         const auto same = std::ranges::find(files, files_[old]);
         if (same != files.end()) {
             progress[static_cast<std::size_t>(same - files.begin())] = std::move(progress_[old]);
-        } else if (progress_[old].state != FileState::Done) {
-            progress_[old].part = File{};
+        } else if (!progress_[old].done) {
             std::error_code ec;
             fs::remove(temp_path(dir_, files_[old].name), ec);
         }
@@ -332,18 +348,30 @@ void Download::adopt(const std::vector<FileEntry>& files) {
     done_ = 0;
     kept_ = 0;
     for (std::uint32_t id = 0; id < files_.size(); ++id) {
-        kept_ += progress_[id].got;
-        if (progress_[id].state == FileState::Done) {
+        FileProgress& p = progress_[id];
+        if (p.done) {
+            kept_ += files_[id].size;
             ++done_;
-        } else {
-            progress_[id].state = FileState::Todo;
-            todo_.push_back(id);
+            continue;
+        }
+        p.chunks.resize(static_cast<std::size_t>(detail::chunk_count(files_[id].size)));
+        p.left = 0;
+        for (std::uint32_t c = 0; c < p.chunks.size(); ++c) {
+            kept_ += p.chunks[c].got;
+            if (missing({id, c}).length > 0) {
+                todo_.push_back({id, c});
+                ++p.left;
+            }
+        }
+        if (p.left == 0) {  // empty, or received but not renamed: one task to finish it
+            todo_.push_back({id, 0});
+            p.left = 1;
         }
     }
 }
 
 void Download::work(Link first) {
-    // No more connections than there are files to share out.
+    // No more connections than there are chunks to share out.
     const std::size_t n = std::clamp<std::size_t>(req_.connections, 1, std::max<std::size_t>(todo_.size(), 1));
     std::vector<std::jthread> workers;
     workers.reserve(n);
@@ -355,7 +383,7 @@ void Download::work(Link first) {
 
 void Download::worker(std::size_t index, std::optional<Link> link) {
     Backoff backoff{req_.retry, seed_ ^ (index * 0x9E3779B97F4A7C15ULL)};
-    std::vector<std::uint32_t> mine;  // files this connection holds Busy
+    std::vector<Task> mine;  // chunks this connection holds
     for (;;) {
         std::uint64_t received = 0;
         std::exception_ptr error;
@@ -376,7 +404,7 @@ void Download::worker(std::size_t index, std::optional<Link> link) {
             } else {
                 track(&link->sock, true);
             }
-            serve_files(*link, mine, received);
+            take_chunks(*link, mine, received);
             track(&link->sock, false);
             return;
         } catch (const ServerError& e) {
@@ -417,8 +445,8 @@ void Download::worker(std::size_t index, std::optional<Link> link) {
     }
 }
 
-// Claims batches of files and receives them until none are left.
-void Download::serve_files(Link& link, std::vector<std::uint32_t>& mine, std::uint64_t& received) {
+// Claims batches of chunks and receives them until none are left.
+void Download::take_chunks(Link& link, std::vector<Task>& mine, std::uint64_t& received) {
     std::vector<std::byte> buf(max_data_len);
     for (;;) {
         bool send_ack = false;
@@ -435,37 +463,36 @@ void Download::serve_files(Link& link, std::vector<std::uint32_t>& mine, std::ui
             return;
         }
         Req batch;
-        for (const std::uint32_t id : mine) {
-            const FileProgress& p = progress_[id];
-            if (p.got < files_[id].size) {
-                batch.ranges.push_back({.file_id = id, .offset = p.got, .length = files_[id].size - p.got});
+        for (const Task task : mine) {
+            if (const Range range = missing(task); range.length > 0) {
+                batch.ranges.push_back(range);
             }
         }
         if (!batch.ranges.empty()) {
             send_message(link.sock, batch);
         }
         while (!mine.empty()) {
-            receive_rest(link, mine.front(), received, buf);
-            finish_file(mine.front());
+            receive_chunk(link, mine.front(), received, buf);
+            finish_chunk(mine.front());
             mine.erase(mine.begin());
         }
     }
 }
 
-// Receives the rest of file `id` (the next range the server sends, unless
-// nothing is missing), then checks it and renames it into place. DATA
-// payloads are written as they arrive, not frame by frame, so a connection
-// cut mid-frame keeps every byte that got through.
-void Download::receive_rest(Link& link, std::uint32_t id, std::uint64_t& received,
-                            std::vector<std::byte>& buf) {
-    FileProgress& p = progress_[id];
-    const FileEntry& entry = files_[id];
-    const fs::path part = temp_path(dir_, entry.name);
-    if (!p.part) {
-        p.part = File::open_write(part);
-        p.part.truncate(p.got);  // discard bytes newer than the checkpoint (or all of a stale file)
+// Receives the missing bytes of a chunk (the next range the server sends,
+// unless nothing is missing). DATA payloads are written as they arrive, not
+// frame by frame, so a connection cut mid-frame keeps every byte that got
+// through. Other connections may be writing other chunks of the same file.
+void Download::receive_chunk(Link& link, Task task, std::uint64_t& received,
+                             std::vector<std::byte>& buf) {
+    detail::Chunk& chunk = progress_[task.file].chunks[task.chunk];
+    const FileEntry& entry = files_[task.file];
+    Range want = missing(task);
+    if (want.length == 0) {
+        return;
     }
-    while (p.got < entry.size) {
+    File part = File::open_write(temp_path(dir_, entry.name));
+    while (want.length > 0) {
         const auto header = read_frame_header(link.sock);
         if (!header) {
             throw ConnectionClosed("the server closed the connection");
@@ -488,12 +515,12 @@ void Download::receive_rest(Link& link, std::uint32_t id, std::uint64_t& receive
         const std::uint32_t file_id = fields.get_u32();
         const std::uint64_t offset = fields.get_u64();
         std::size_t left = header->length - data_header_len;
-        if (file_id != id || offset != p.got) {
-            protocol_error(std::format("expected DATA for file {} at offset {}, got file {} at {}", id,
-                                       p.got, file_id, offset));
+        if (file_id != want.file_id || offset != want.offset) {
+            protocol_error(std::format("expected DATA for file {} at offset {}, got file {} at {}",
+                                       want.file_id, want.offset, file_id, offset));
         }
-        if (left > entry.size - p.got) {
-            protocol_error(std::format("DATA runs past the end of {}", printable(entry.name)));
+        if (left > want.length) {
+            protocol_error(std::format("more DATA than requested of {}", printable(entry.name)));
         }
         while (left > 0) {
             const std::size_t n = link.sock.recv_some(std::span{buf}.first(std::min(left, buf.size())));
@@ -502,12 +529,14 @@ void Download::receive_rest(Link& link, std::uint32_t id, std::uint64_t& receive
                                                    header->length - data_header_len - left));
             }
             const auto piece = std::span{buf}.first(n);
-            p.part.write_at(piece, p.got);
-            const std::uint32_t crc = crc32_update(p.crc, piece);
+            part.write_at(piece, want.offset);
+            want.offset += n;
+            want.length -= n;
+            const std::uint32_t crc = crc32_update(chunk.crc, piece);
             {
                 const std::lock_guard lock{mu_};
-                p.crc = crc;
-                p.got += n;
+                chunk.crc = crc;
+                chunk.got += n;
             }
             received += n;
             received_.fetch_add(n, std::memory_order_relaxed);
@@ -515,22 +544,47 @@ void Download::receive_rest(Link& link, std::uint32_t id, std::uint64_t& receive
             checkpoint();
         }
     }
-    if (p.crc != entry.crc) {
-        p.part = File{};
+}
+
+// The connection that finishes a file's last chunk checks the whole file and
+// renames it into place.
+void Download::finish_chunk(Task task) {
+    FileProgress& p = progress_[task.file];
+    {
+        const std::lock_guard lock{mu_};
+        if (--p.left > 0) {
+            return;
+        }
+    }
+    const FileEntry& entry = files_[task.file];
+    const fs::path part = temp_path(dir_, entry.name);
+    std::uint32_t crc = 0;
+    for (std::size_t i = 0; i < p.chunks.size(); ++i) {
+        crc = crc32_combine(crc, p.chunks[i].crc, detail::chunk_length(entry.size, i));
+    }
+    if (crc != entry.crc) {
         std::error_code ec;
         fs::remove(part, ec);
         throw IntegrityError(std::format("{} is corrupt: CRC-32 {:08x}, expected {:08x}",
-                                         printable(entry.name), p.crc, entry.crc));
+                                         printable(entry.name), crc, entry.crc));
     }
-    p.part = File{};  // close before renaming
+    File::open_write(part).truncate(entry.size);  // creates an empty file; cuts a longer stale one
     fs::rename(part, dir_ / entry.name);
+    {
+        const std::lock_guard lock{mu_};
+        p.done = true;
+        p.chunks.clear();
+        ++done_;
+    }
+    cv_.notify_all();
+    checkpoint();
 }
 
-// Waits for work and claims a batch of it: up to max_req_ranges files, fewer
+// Waits for work and claims a batch of it: up to max_req_ranges chunks, fewer
 // when that leaves something for the other connections. Empty when everything
 // is done (send_ack is set for the one connection that should say so) or the
 // download was aborted.
-std::vector<std::uint32_t> Download::claim(bool& send_ack) {
+std::vector<Task> Download::claim(bool& send_ack) {
     std::unique_lock lock{mu_};
     cv_.wait(lock, [this] { return aborted_ || !todo_.empty() || done_ == files_.size(); });
     if (aborted_ || todo_.empty()) {
@@ -538,41 +592,24 @@ std::vector<std::uint32_t> Download::claim(bool& send_ack) {
         return {};
     }
     const std::size_t share = (todo_.size() + req_.connections - 1) / req_.connections;
-    const std::size_t n = std::clamp<std::size_t>(share, 1, max_req_ranges);
-    std::vector<std::uint32_t> batch;
-    for (std::size_t i = 0; i < n && !todo_.empty(); ++i) {
-        batch.push_back(todo_.front());
-        todo_.pop_front();
-        progress_[batch.back()].state = FileState::Busy;
-    }
+    const auto n = static_cast<std::ptrdiff_t>(std::clamp<std::size_t>(share, 1, max_req_ranges));
+    std::vector<Task> batch(todo_.begin(), todo_.begin() + n);
+    todo_.erase(todo_.begin(), todo_.begin() + n);
     return batch;
 }
 
-// A lost connection hands its unfinished files back, to the front of the
+// A lost connection hands its unfinished chunks back, to the front of the
 // queue so they are picked up next.
-void Download::give_back(std::vector<std::uint32_t>& ids) {
-    if (ids.empty()) {
+void Download::give_back(std::vector<Task>& tasks) {
+    if (tasks.empty()) {
         return;
     }
     {
         const std::lock_guard lock{mu_};
-        for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
-            progress_[*it].state = FileState::Todo;
-            todo_.push_front(*it);
-        }
+        todo_.insert(todo_.begin(), tasks.begin(), tasks.end());
     }
-    ids.clear();
+    tasks.clear();
     cv_.notify_all();
-}
-
-void Download::finish_file(std::uint32_t id) {
-    {
-        const std::lock_guard lock{mu_};
-        progress_[id].state = FileState::Done;
-        ++done_;
-    }
-    cv_.notify_all();
-    checkpoint();
 }
 
 // Stops every connection: shuts their sockets so none stays blocked.

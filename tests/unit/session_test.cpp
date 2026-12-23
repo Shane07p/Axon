@@ -19,7 +19,7 @@ using axon::Topic;
 const auto topic = std::make_shared<const Topic>(
     Topic{.name = "t", .dir = "/nowhere", .files = {{"a", 100, 0}, {"b", 50, 0}}});
 
-TEST(Session, CountsBytesSentAgainBelowTheHighWaterMark) {
+TEST(Session, CountsBytesSentAgain) {
     Session s{1, topic};
     s.record_sent(0, 0, 40);   // first 40 bytes
     s.record_sent(0, 40, 30);  // next 30: nothing repeated
@@ -29,9 +29,27 @@ TEST(Session, CountsBytesSentAgainBelowTheHighWaterMark) {
     EXPECT_EQ(s.stats().redundant, 20u);
     s.record_sent(0, 0, 10);  // entirely old
     EXPECT_EQ(s.stats().redundant, 30u);
-    s.record_sent(1, 0, 50);  // another file has its own mark
+    s.record_sent(1, 0, 50);  // another file is counted separately
     EXPECT_EQ(s.stats().redundant, 30u);
     EXPECT_EQ(s.stats().payload, 180u);
+}
+
+TEST(Session, CountsBytesSentAgainInAnyOrder) {
+    Session s{1, topic};
+    s.record_sent(0, 60, 20);  // 60..80, as when another connection has a later chunk
+    s.record_sent(0, 0, 20);   // 0..20
+    s.record_sent(0, 30, 10);  // 30..40
+    EXPECT_EQ(s.stats().redundant, 0u);
+    EXPECT_EQ(s.bytes_left(), 100u);
+    s.record_sent(0, 10, 60);  // 10..70: 10..20, 30..40 and 60..70 again
+    EXPECT_EQ(s.stats().redundant, 30u);
+    EXPECT_EQ(s.bytes_left(), 70u);
+    s.record_sent(0, 80, 20);  // touches 0..80
+    s.record_sent(1, 0, 50);
+    EXPECT_EQ(s.stats().redundant, 30u);
+    EXPECT_EQ(s.bytes_left(), 0u);
+    s.record_sent(0, 0, 100);
+    EXPECT_EQ(s.stats().redundant, 130u);
 }
 
 TEST(Session, CountsConnections) {
