@@ -62,9 +62,12 @@ Rerun the same `axon fetch` command after an interruption to resume. While
 downloading, Axon saves progress about once a second in
 `downloads/animals/.axon-state`; a crash may require downloading the bytes
 since the last checkpoint again. If a fetch gives up, it saves the exact
-progress before reporting the error. Files whose name, size or CRC-32 changed
+progress before reporting the error. Files whose name, size or SHA-256 changed
 on the server start over. The checkpoint is removed when the download succeeds.
 The file names `.axon-state` and `.axon-state.tmp` are reserved for this metadata.
+Protocol version 2 uses SHA-256 to identify files across sessions and checkpoints;
+CRC-32 still verifies transferred bytes. Upgrade the client and server together.
+Version 1 checkpoints are ignored, so the first fetch after upgrading starts fresh.
 
 For a client restart, interrupt a large fetch with Ctrl+C after a few seconds,
 then rerun it with the same topic and output folder:

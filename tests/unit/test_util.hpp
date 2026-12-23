@@ -5,13 +5,26 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #include <gtest/gtest.h>
 
+#include "axon/crc32.hpp"
+#include "axon/protocol/messages.hpp"
+#include "axon/sha256.hpp"
+
 namespace axon::test {
+
+inline proto::FileEntry file_entry(std::string name, std::string_view content) {
+    const auto data = std::as_bytes(std::span{content.data(), content.size()});
+    Sha256 hash;
+    hash.update(data);
+    return {std::move(name), content.size(), crc32_update(0, data), hash.finish()};
+}
 
 inline std::size_t open_fd_count() {
     const std::filesystem::directory_iterator it{"/proc/self/fd"};

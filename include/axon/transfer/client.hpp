@@ -78,7 +78,7 @@ struct FetchStats {
 // reconnects with backoff and rejoins the session. Every file continues from
 // the exact byte it has. If the server no longer knows the session (it was
 // restarted, say), a new session is opened, and every file whose name, size
-// and CRC-32 are unchanged keeps what was already downloaded; the others start
+// and hashes are unchanged keeps what was already downloaded; the others start
 // over. The very first connect is not retried, so a wrong address fails at once.
 // Progress is checkpointed about once a second and on failure; rerunning fetch
 // keeps saved data for unchanged files, including files already completed.

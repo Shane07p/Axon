@@ -21,8 +21,8 @@ struct Topic {
 };
 
 // The topics under a root folder, scanned once: every sub-folder is a topic
-// and every regular file directly inside it is one of its files, with its size
-// and CRC-32. Symlinks, nested folders, unreadable files and names the
+// and every regular file directly inside it is one of its files, with its size,
+// CRC-32 and SHA-256. Symlinks, nested folders, unreadable files and names the
 // protocol cannot carry are skipped and reported in warnings().
 class Dataset {
 public:

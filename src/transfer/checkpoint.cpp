@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <system_error>
 #include <unordered_set>
@@ -32,11 +33,11 @@ std::vector<Saved> load_checkpoint(const fs::path& file) {
             return {};
         }
         ByteReader r{body};
-        if (r.get_u32() != proto::tag("AXST") || r.get_u16() != 1) {
+        if (r.get_u32() != proto::tag("AXST") || r.get_u16() != 2) {
             return {};
         }
         const auto count = r.get_u32();
-        if (count > r.remaining() / 27) {  // shortest record: a one-byte name
+        if (count > r.remaining() / 59) {  // shortest record, including the 32-byte identity
             return {};
         }
         std::vector<Saved> saved;
@@ -49,6 +50,7 @@ std::vector<Saved> load_checkpoint(const fs::path& file) {
             }
             Saved& s = saved.emplace_back();
             s.entry = {std::string{name}, r.get_u64(), r.get_u32()};
+            std::ranges::copy(r.get_bytes(s.entry.sha256.size()), s.entry.sha256.begin());
             s.have = r.get_u64();
             s.have_crc = r.get_u32();
             if (s.have > s.entry.size) {
@@ -67,12 +69,13 @@ std::vector<Saved> load_checkpoint(const fs::path& file) {
 void save_checkpoint(const fs::path& file, std::span<const Saved> files) {
     ByteWriter w;
     w.put_u32(proto::tag("AXST"));
-    w.put_u16(1);
+    w.put_u16(2);
     w.put_u32(static_cast<std::uint32_t>(files.size()));
     for (const Saved& s : files) {
         w.put_str(s.entry.name);
         w.put_u64(s.entry.size);
         w.put_u32(s.entry.crc);
+        w.put_bytes(s.entry.sha256);
         w.put_u64(s.have);
         w.put_u32(s.have_crc);
     }

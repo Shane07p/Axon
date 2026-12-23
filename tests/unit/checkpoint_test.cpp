@@ -21,7 +21,8 @@ class CheckpointTest : public axon::test::TempDirTest {};
 
 TEST_F(CheckpointTest, RoundTripsReplacesAndLeavesNoTemporaryFile) {
     const auto path = dir_ / ".axon-state";
-    const std::vector<Saved> files{{{"a.txt", 1000, 42}, 600, 123}, {{"empty", 0, 0}, 0, 0}};
+    const std::vector<Saved> files{{axon::test::file_entry("a.txt", std::string(1000, 'a')), 600, 123},
+                                   {axon::test::file_entry("empty", ""), 0, 0}};
     save_checkpoint(path, files);
     EXPECT_EQ(load_checkpoint(path), files);
     save_checkpoint(path, std::span{files}.first(1));
@@ -37,12 +38,13 @@ TEST_F(CheckpointTest, RejectsCorruptAndMalformedState) {
         SCOPED_TRACE(kind);
         axon::ByteWriter w;
         w.put_u32(kind == 0 ? 0 : axon::proto::tag("AXST"));
-        w.put_u16(kind == 1 ? 2 : 1);
+        w.put_u16(kind == 1 ? 1 : 2);
         w.put_u32(kind == 2 ? 2 : kind == 3 ? 1000 : 1);
         for (int n = 0; n < (kind == 2 ? 2 : 1); ++n) {
             w.put_str(kind == 4 ? "../x" : "x");
             w.put_u64(10);
             w.put_u32(42);
+            w.put_bytes(std::array<std::byte, 32>{});
             w.put_u64(kind == 5 ? 11 : 5);
             w.put_u32(123);
         }
@@ -78,6 +80,22 @@ TEST_F(CheckpointTest, MissingOrNonregularStateIsIgnored) {
     auto large = axon::File::open_write(dir_ / "large");
     large.truncate(64 * 1024 * 1024 + 1);
     EXPECT_TRUE(load_checkpoint(large.path()).empty());
+}
+
+TEST_F(CheckpointTest, VersionOneStateIsIgnoredEvenWithAValidChecksum) {
+    axon::ByteWriter w;
+    w.put_u32(axon::proto::tag("AXST"));
+    w.put_u16(1);
+    w.put_u32(1);
+    w.put_str("old");
+    w.put_u64(10);
+    w.put_u32(42);
+    w.put_u64(5);
+    w.put_u32(123);
+    w.put_u32(axon::crc32_update(0, w.view()));
+    auto file = axon::File::open_write(dir_ / ".axon-state");
+    file.write_at(w.view(), 0);
+    EXPECT_TRUE(load_checkpoint(file.path()).empty());
 }
 
 TEST_F(CheckpointTest, FailedReplacementCleansUpItsTemporaryFile) {

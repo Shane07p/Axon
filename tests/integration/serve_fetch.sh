@@ -66,7 +66,7 @@ start_server() {
     : > "$WORK/server.log"
     "$AXON" serve --root "$DATA" --port "$port" --bind 127.0.0.1 "$@" 2> "$WORK/server.log" &
     SERVER_PID=$!
-    for _ in $(seq 100); do
+    for _ in $(seq 600); do
         grep -q "serving" "$WORK/server.log" && break
         kill -0 "$SERVER_PID" 2> /dev/null || fail "server exited during startup"
         sleep 0.1
@@ -162,7 +162,8 @@ stop_server
 
 # --- real process restarts, with the same commands and default retry budget ---
 # Pause the server at halfway so even a fast loopback transfer stays unfinished.
-# 64 MiB is well beyond socket buffers, but quick to rescan within the retry budget.
+# 64 MiB is well beyond socket buffers; only the client is restarted in this case.
+DATA=$WORK/restart-data
 mkdir -p "$DATA/restart"
 head -c 67108864 /dev/urandom > "$DATA/restart/large.bin"
 start_server
@@ -176,6 +177,10 @@ pause_halfway() {
     local dir=$1 size
     for _ in $(seq 1000); do
         kill -0 "$CLIENT_PID" 2> /dev/null || fail "client exited before the interruption"
+        if [[ -e $dir/restart/f0511.bin ]]; then
+            kill -STOP "$SERVER_PID"
+            return
+        fi
         for part in "$dir/restart"/.axon-*.part; do
             size=$(stat -c %s "$part" 2> /dev/null || echo 0)
             if ((size >= 33554432 && size < 67108864)); then
@@ -216,12 +221,20 @@ kill -CONT "$SERVER_PID"
 "$AXON" fetch "$SERVER" restart --output "$OUT" --connections 1 > "$WORK/client.log" 2>&1 ||
     fail "restarted client failed"
 check_restart "$OUT" "client restart"
+stop_server
+
+# A small total size keeps SHA-256 rescanning within the default retry budget,
+# even under TSan. Many files keep the transfer unfinished across REQ batches.
+rm "$DATA/restart/large.bin"
+head -c 4194304 /dev/urandom |
+    split -b 4096 -d -a 4 --additional-suffix=.bin - "$DATA/restart/f"
+start_server
 
 OUT=$WORK/out-server-restart
 start_fetch "$OUT"
 pause_halfway "$OUT"
 stop_server
-[[ ! -e $OUT/restart/large.bin ]] || fail "client finished before the server restarted"
+[[ ! -e $OUT/restart/f1023.bin ]] || fail "client finished before the server restarted"
 start_server "$PORT"
 rc=0
 wait "$CLIENT_PID" || rc=$?

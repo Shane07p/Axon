@@ -62,7 +62,8 @@ TEST_F(DatasetTest, ScansTopicsWithSortedFilesSizesAndCrcs) {
     EXPECT_EQ(animals.name, "animals");
     EXPECT_EQ(d.topics()[1].name, "plants");
     const std::vector<FileEntry> expected{
-        {"a.txt", 1, crc_of("a")}, {"b.txt", 2, crc_of("bb")}, {"empty.bin", 0, 0}};
+        axon::test::file_entry("a.txt", "a"), axon::test::file_entry("b.txt", "bb"),
+        axon::test::file_entry("empty.bin", "")};
     EXPECT_EQ(animals.files, expected);
     EXPECT_EQ(animals.file_path(1), dir_ / "animals" / "b.txt");
     EXPECT_TRUE(d.warnings().empty()) << all_warnings(d);
@@ -88,6 +89,7 @@ TEST_F(DatasetTest, CrcCoversFilesLargerThanOneRead) {
     ASSERT_EQ(d.topics()[0].files.size(), 1u);
     EXPECT_EQ(d.topics()[0].files[0].size, big.size());
     EXPECT_EQ(d.topics()[0].files[0].crc, crc_of(big));
+    EXPECT_EQ(d.topics()[0].files[0].sha256, axon::test::file_entry("big.bin", big).sha256);
 }
 
 TEST_F(DatasetTest, SkipsWhatItShouldNotServeAndSaysWhy) {

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "axon/crc32.hpp"
+#include "axon/sha256.hpp"
 #include "axon/storage/file.hpp"
 
 namespace axon {
@@ -17,15 +18,18 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t read_chunk = 64 * 1024;
 
-// Reads the file once for its size and CRC-32. `buf` is reused across files.
+// Reads the file once for its size and both hashes. `buf` is reused across files.
 proto::FileEntry measure(const fs::path& path, std::string name, std::vector<std::byte>& buf) {
     const File f = File::open_read(path);
     proto::FileEntry e{.name = std::move(name)};
+    Sha256 hash;
     for (;;) {
         const std::size_t n = f.read_at(buf, e.size);
         e.crc = crc32_update(e.crc, std::span{buf}.first(n));
+        hash.update(std::span{buf}.first(n));
         e.size += n;
         if (n < buf.size()) {
+            e.sha256 = hash.finish();
             return e;  // end of file
         }
     }

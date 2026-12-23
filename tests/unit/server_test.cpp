@@ -522,7 +522,7 @@ TEST_F(ServerTest, ListsTopicsWithFileCountsAndSizes) {
 TEST_F(ServerTest, RefusesListFromOtherProtocolVersion) {
     start();
     auto sock = connect();
-    EXPECT_EQ(expect_err(sock, List{.version = 2}).code, ErrCode::BadVersion);
+    EXPECT_EQ(expect_err(sock, List{.version = 1}).code, ErrCode::BadVersion);
 }
 
 TEST_F(ServerTest, RefusesUnknownTopic) {
@@ -533,8 +533,11 @@ TEST_F(ServerTest, RefusesUnknownTopic) {
 
 TEST_F(ServerTest, RefusesOtherProtocolVersion) {
     start();
-    auto sock = connect();
-    EXPECT_EQ(expect_err(sock, Get{.version = 99, .topic = "animals"}).code, ErrCode::BadVersion);
+    for (const auto version : {1u, 99u}) {
+        auto sock = connect();
+        EXPECT_EQ(expect_err(sock, Get{.version = static_cast<std::uint16_t>(version), .topic = "animals"}).code,
+                  ErrCode::BadVersion);
+    }
 }
 
 TEST_F(ServerTest, RefusesSessionResume) {

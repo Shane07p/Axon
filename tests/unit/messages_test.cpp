@@ -11,6 +11,7 @@
 
 #include "axon/protocol/bytes.hpp"
 #include "axon/protocol/messages.hpp"
+#include "test_util.hpp"
 
 namespace {
 
@@ -40,7 +41,8 @@ void expect_rejected(const Message& m) {
     EXPECT_THROW((void)decode(tag_of(m), encode(m)), DecodeError);
 }
 
-const std::vector<FileEntry> two_files{{"a.txt", 10, 0xAAAAAAAA}, {"b.bin", 0, 0}};
+const std::vector<FileEntry> two_files{axon::test::file_entry("a.txt", "0123456789"),
+                                      axon::test::file_entry("b.bin", "")};
 
 // --- round trips and layout ---
 
@@ -55,12 +57,24 @@ TEST(Messages, GetNeedsAtLeastOneConnection) {
 }
 
 TEST(Messages, OkRoundTripsWithAndWithoutList) {
-    const Ok with{.session_id = 7, .dataset_id = 0xFEEDFACECAFEBEEF, .files = two_files};
+    const Ok with{.session_id = 7, .files = two_files};
     EXPECT_EQ(round_trip(with), with);
     const Ok empty_list{.session_id = 7, .files = std::vector<FileEntry>{}};
     EXPECT_EQ(round_trip(empty_list), empty_list);
     const Ok without{.session_id = 7};
     EXPECT_EQ(round_trip(without), without);
+}
+
+TEST(Messages, OkWireLayoutIncludesHashAndNoDatasetId) {
+    FileEntry entry{"x", 3, 0x01020304};
+    for (std::size_t i = 0; i < entry.sha256.size(); ++i) {
+        entry.sha256[i] = static_cast<std::byte>(i);
+    }
+    auto expected = bytes_of({0, 0, 0, 0, 0, 0, 0, 7, 1, 0, 0, 0, 1,
+                              0, 1, 'x', 0, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3, 4});
+    expected.insert(expected.end(), entry.sha256.begin(), entry.sha256.end());
+    EXPECT_EQ(encode(Ok{.session_id = 7, .files = std::vector<FileEntry>{entry}}), expected);
+    EXPECT_EQ(encode(Ok{.session_id = 7}).size(), 9u);
 }
 
 TEST(Messages, ErrRoundTripsAndKeepsUnknownCodes) {
@@ -92,7 +106,7 @@ TEST(Messages, DataViewsThePayloadWithoutCopying) {
 
 TEST(Messages, ListAndTopicsRoundTrip) {
     EXPECT_EQ(round_trip(List{}), List{});
-    EXPECT_EQ(encode(List{}), bytes_of({0x00, 0x01}));  // just the version
+    EXPECT_EQ(encode(List{}), bytes_of({0x00, 0x02}));  // just the version
     const Topics m{{{"animals", 3, 0xFFFF'FFFF'FFFF}, {"plants", 0, 0}}};
     EXPECT_EQ(round_trip(m), m);
     EXPECT_EQ(round_trip(Topics{}), Topics{});
@@ -122,7 +136,7 @@ TEST(Messages, AckHasEmptyPayload) {
 TEST(Messages, GetWireLayout) {
     const auto payload = encode(
         Get{.topic = "ab", .session_id = 0x0102030405060708, .connections = 4, .want_list = true});
-    EXPECT_EQ(payload, bytes_of({0x00, 0x01,                                      // version
+    EXPECT_EQ(payload, bytes_of({0x00, 0x02,                                      // version
                                  0x00, 0x02, 'a', 'b',                            // topic
                                  0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,  // session
                                  0x00, 0x04,                                      // connections
@@ -146,8 +160,8 @@ TEST(Messages, UnknownTypeIsRejected) {
 TEST(Messages, TruncatedOrPaddedPayloadsAreRejected) {
     const std::vector<Message> samples{
         Get{.topic = "animals", .session_id = 9},
-        Ok{.session_id = 1, .dataset_id = 2},
-        Ok{.session_id = 1, .dataset_id = 2, .files = two_files},
+        Ok{.session_id = 1},
+        Ok{.session_id = 1, .files = two_files},
         Err{.code = ErrCode::Internal, .reason = "disk"},
         Req{{{.file_id = 1, .offset = 0, .length = 10}, {.file_id = 2, .offset = 5, .length = 1}}},
         Ack{},
@@ -178,9 +192,9 @@ TEST(Messages, DataWithTruncatedHeaderIsRejected) {
 // --- malformed fields ---
 
 TEST(Messages, GetFromAnotherVersionDecodesToJustTheVersion) {
-    const auto payload = bytes_of({0x00, 0x02, 0xFF, 0xFF, 0xFF});  // v2, unknown layout
+    const auto payload = bytes_of({0x00, 0x01, 0xFF, 0xFF, 0xFF});  // v1, unknown layout
     const auto m = std::get<Get>(decode(tag_of(Get{}), payload));
-    EXPECT_EQ(m.version, 2);
+    EXPECT_EQ(m.version, 1);
     EXPECT_TRUE(m.topic.empty());
 }
 
@@ -215,7 +229,6 @@ TEST(Messages, OkRejectsUnsafeOrDuplicateFileNames) {
 TEST(Messages, OkRejectsCountLargerThanPayload) {
     ByteWriter w;
     w.put_u64(1);
-    w.put_u64(2);
     w.put_u8(1);
     w.put_u32(std::numeric_limits<std::uint32_t>::max());  // 4 billion entries, 0 bytes of them
     EXPECT_THROW((void)decode(tag_of(Ok{}), w.view()), DecodeError);
@@ -224,7 +237,6 @@ TEST(Messages, OkRejectsCountLargerThanPayload) {
 TEST(Messages, OkRejectsBadListFlag) {
     ByteWriter w;
     w.put_u64(1);
-    w.put_u64(2);
     w.put_u8(7);
     EXPECT_THROW((void)decode(tag_of(Ok{}), w.view()), DecodeError);
 }

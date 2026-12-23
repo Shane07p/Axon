@@ -13,8 +13,8 @@ namespace {
 
 constexpr std::uint64_t u64_max = std::numeric_limits<std::uint64_t>::max();
 
-// Smallest encoded FileEntry: name length (2) + 1-byte name + size (8) + crc (4).
-constexpr std::size_t min_entry_len = 2 + 1 + 8 + 4;
+// Smallest encoded FileEntry: name length (2) + name (1) + size (8) + CRC (4) + SHA (32).
+constexpr std::size_t min_entry_len = 2 + 1 + 8 + 4 + 32;
 
 // Smallest encoded TopicInfo: name length (2) + 1-byte name + files (4) + bytes (8).
 constexpr std::size_t min_topic_len = 2 + 1 + 4 + 8;
@@ -57,7 +57,6 @@ void put(ByteWriter& w, const Get& m) {
 
 void put(ByteWriter& w, const Ok& m) {
     w.put_u64(m.session_id);
-    w.put_u64(m.dataset_id);
     w.put_u8(static_cast<std::uint8_t>(m.files.has_value()));
     if (m.files) {
         w.put_u32(static_cast<std::uint32_t>(m.files->size()));
@@ -65,6 +64,7 @@ void put(ByteWriter& w, const Ok& m) {
             w.put_str(f.name);
             w.put_u64(f.size);
             w.put_u32(f.crc);
+            w.put_bytes(f.sha256);
         }
     }
 }
@@ -126,7 +126,6 @@ Get decode_get(ByteReader& r) {
 Ok decode_ok(ByteReader& r) {
     Ok m;
     m.session_id = r.get_u64();
-    m.dataset_id = r.get_u64();
     if (!get_bool(r, "OK has_list")) {
         return m;
     }
@@ -150,6 +149,7 @@ Ok decode_ok(ByteReader& r) {
         f.name = name;
         f.size = r.get_u64();
         f.crc = r.get_u32();
+        std::ranges::copy(r.get_bytes(f.sha256.size()), f.sha256.begin());
     }
     return m;
 }

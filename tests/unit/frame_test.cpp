@@ -33,7 +33,7 @@ std::array<std::byte, frame_header_len> header(std::uint32_t type, std::uint32_t
 TEST_F(FrameTest, EveryMessageTypeArrivesIntact) {
     auto [a, b] = Socket::pair();
     const Get get{.topic = "animals", .session_id = 3, .want_list = true};
-    const Ok ok{.session_id = 3, .dataset_id = 9, .files = std::vector<FileEntry>{{"x", 1, 2}}};
+    const Ok ok{.session_id = 3, .files = std::vector<FileEntry>{{"x", 1, 2}}};
     const Err err{.code = ErrCode::BadRange, .reason = "past end"};
     const Req req{{{.file_id = 0, .offset = 0, .length = 1}}};
     const std::vector<std::byte> chunk(max_data_len, std::byte{0x5A});

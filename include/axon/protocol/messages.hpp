@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -11,7 +12,7 @@
 
 namespace axon::proto {
 
-inline constexpr std::uint16_t protocol_version = 1;
+inline constexpr std::uint16_t protocol_version = 2;
 inline constexpr std::size_t max_topic_len = 255;
 inline constexpr std::size_t max_name_len = 255;
 inline constexpr std::size_t max_req_ranges = 16;
@@ -42,6 +43,7 @@ struct FileEntry {
     std::string name{};
     std::uint64_t size = 0;
     std::uint32_t crc = 0;
+    std::array<std::byte, 32> sha256{};
     bool operator==(const FileEntry&) const = default;
 };
 
@@ -65,7 +67,6 @@ struct Get {
 struct Ok {
     static constexpr MsgType type = MsgType::Ok;
     std::uint64_t session_id = 0;
-    std::uint64_t dataset_id = 0;
     std::optional<std::vector<FileEntry>> files{};
     bool operator==(const Ok&) const = default;
 };

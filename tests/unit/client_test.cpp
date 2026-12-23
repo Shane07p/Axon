@@ -38,6 +38,7 @@ using axon::Socket;
 using axon::test::FakeServer;
 using axon::test::LiveServer;
 using axon::test::write_file;
+using axon::test::file_entry;
 
 // The whole file; empty if it does not exist.
 std::string read_file(const fs::path& p) {
@@ -246,7 +247,7 @@ void send_frames(Socket& sock, std::string_view content, std::size_t from, std::
 
 TEST_F(FetchTest, ResumesAtTheExactByteEvenMidFrame) {
     const std::string content = patterned(300'000);
-    const FileEntry entry{"x.bin", content.size(), crc_of(content)};
+    const FileEntry entry = file_entry("x.bin", content);
     std::uint64_t resumed_at = 0;
     {
         const FakeServer server{
@@ -282,7 +283,7 @@ TEST_F(FetchTest, ResumesAtTheExactByteEvenMidFrame) {
 
 TEST_F(FetchTest, ResumesAfterAConnectionReset) {
     const std::string content = patterned(200'000);
-    const FileEntry entry{"x.bin", content.size(), crc_of(content)};
+    const FileEntry entry = file_entry("x.bin", content);
     {
         const FakeServer server{
             [&](Socket& sock, int i) {
@@ -329,7 +330,7 @@ AfterLoss after_lost_session(const fs::path& out, const std::string& topic, cons
     const auto entries = [](const std::vector<Named>& files) {
         std::vector<FileEntry> list;
         for (const Named& f : files) {
-            list.push_back({f.name, f.content.size(), crc_of(f.content)});
+            list.push_back(file_entry(f.name, f.content));
         }
         return list;
     };
@@ -409,15 +410,21 @@ TEST_F(FetchTest, NewSessionStartsChangedFilesOver) {
 }
 
 TEST_F(FetchTest, ServerRestartMidDownloadKeepsWhatArrived) {
-    const std::string content = patterned(8'000'000);
+    const std::string content = patterned(2'000'000);
     for (int i = 0; i < 4; ++i) {
         write_file(data() / "t" / std::format("f{}", i), content);
     }
-    std::optional<LiveServer> server{std::in_place, data()};
+    // The first server cuts each connection within its half of the topic, so
+    // the download cannot finish there. Neither reconnects before the restart.
+    std::optional<LiveServer> server{
+        std::in_place, data(),
+        axon::ServerConfig{.idle_timeout = 5s, .fault = {.probability = 1, .seed = 1}}};
     const std::uint16_t port = server->port();
+    std::atomic<int> cut = 0;
+    std::atomic<bool> restarted = false;
+    std::atomic<bool> ended = false;
     FetchStats stats;
     std::exception_ptr error;
-    std::atomic<bool> ended = false;
     std::jthread client{[&] {
         try {
             stats = axon::fetch({.host = "127.0.0.1",
@@ -426,28 +433,33 @@ TEST_F(FetchTest, ServerRestartMidDownloadKeepsWhatArrived) {
                                  .output = out(),
                                  .connections = 2,
                                  .timeout = 5s,
-                                 // Enough tries to outlast the restart, slow under sanitizers.
-                                 .retry = {.max_failures = 100, .first_delay = 10ms, .max_delay = 100ms}});
+                                 .on_retry = [&](const std::string&, std::chrono::milliseconds) {
+                                     ++cut;
+                                     restarted.wait(false);
+                                 }});
         } catch (...) {
             error = std::current_exception();
         }
         ended = true;
     }};
-    while (!fs::exists(out() / "t" / "f0") && !ended) {  // a quarter done, others partway
+    while (cut < 2 && !ended) {
         std::this_thread::sleep_for(1ms);
     }
     server.reset();
     server.emplace(data(), axon::ServerConfig{.idle_timeout = 5s}, port);
+    restarted = true;
+    restarted.notify_all();
     client.join();
     if (error) {
         std::rethrow_exception(error);
     }
     expect_identical("t");
+    EXPECT_EQ(cut, 2);
     EXPECT_EQ(stats.received, stats.bytes) << "what arrived before the restart was not fetched again";
     EXPECT_GT(stats.kept, 0u);
     server->stop();
     EXPECT_EQ(server->stats().sessions_finished, 1u) << "the download finished on the restarted server";
-    EXPECT_LT(server->stats().payload_bytes, stats.bytes);
+    EXPECT_EQ(server->stats().payload_bytes, stats.bytes - stats.kept);
 }
 
 TEST_F(FetchTest, GivesUpAfterAttemptsThatReceiveNothing) {
@@ -549,8 +561,7 @@ TEST_F(FetchTest, ConnectionThatIsCutHandsItsFileToAnother) {
     // Both files span several frames, so whichever one the first connection
     // asks for (that depends on thread timing) can be cut mid-frame.
     const std::vector<std::string> content{patterned(300'000), patterned(200'000)};
-    const std::vector<FileEntry> files{{"big.bin", content[0].size(), crc_of(content[0])},
-                                       {"small.bin", content[1].size(), crc_of(content[1])}};
+    const std::vector<FileEntry> files{file_entry("big.bin", content[0]), file_entry("small.bin", content[1])};
     std::vector<Req> on_second;  // what the second connection was asked for
     std::array<std::uint16_t, 2> hints{};
     std::uint32_t cut_file = 99;
@@ -640,7 +651,7 @@ TEST_F(FetchTest, FatalErrorStopsEveryConnectionPromptly) {
 
 TEST_F(FetchTest, FatalErrorWakesAConnectionStuckOnASilentServer) {
     const std::string good = patterned(1000);
-    const std::vector<FileEntry> files{{"slow.bin", 1000, crc_of(good)}, {"bad.bin", 3, 0}};
+    const std::vector<FileEntry> files{file_entry("slow.bin", good), {"bad.bin", 3, 0}};
     {
         const FakeServer server{
             [&](Socket& sock, int i) {
@@ -689,8 +700,7 @@ void serve_requests(Socket& sock, MessageReader& reader, const std::vector<std::
 
 TEST_F(FetchTest, SessionLostDuringAParallelDownloadOpensANewOne) {
     const std::vector<std::string> content{patterned(100'000), patterned(50'000)};
-    const std::vector<FileEntry> files{{"a.bin", content[0].size(), crc_of(content[0])},
-                                       {"b.bin", content[1].size(), crc_of(content[1])}};
+    const std::vector<FileEntry> files{file_entry("a.bin", content[0]), file_entry("b.bin", content[1])};
     std::vector<Get> gets(4);
     {
         const FakeServer server{
@@ -821,7 +831,7 @@ TEST_F(FetchTest, ServerErrorTextCannotInjectTerminalCodes) {
 
 TEST_F(FetchTest, RerunResumesTheCheckpointSavedOnFailure) {
     const std::vector<std::string> content{"done", patterned(1000)};
-    const std::vector<FileEntry> files{{"a", 4, crc_of(content[0])}, {"b", 1000, crc_of(content[1])}};
+    const std::vector<FileEntry> files{file_entry("a", content[0]), file_entry("b", content[1])};
     {
         const FakeServer server{[&](Socket& sock, int i) {
             MessageReader reader;
@@ -866,7 +876,7 @@ TEST_F(FetchTest, RerunResumesTheCheckpointSavedOnFailure) {
 
 TEST_F(FetchTest, CheckpointBehindTheTemporaryFileDiscardsTheUnsavedTail) {
     const std::string content = patterned(1000);
-    const FileEntry entry{"x", content.size(), crc_of(content)};
+    const FileEntry entry = file_entry("x", content);
     write_file(axon::temp_path(out() / "t", "x"), content.substr(0, 600) + std::string(600, '?'));
     const std::vector<axon::detail::Saved> saved{{entry, 600, crc_of(content.substr(0, 600))}};
     axon::detail::save_checkpoint(out() / "t" / ".axon-state", saved);
@@ -888,7 +898,7 @@ TEST_F(FetchTest, CheckpointBehindTheTemporaryFileDiscardsTheUnsavedTail) {
 }
 
 TEST_F(FetchTest, InvalidOrUnusableSavedFilesStartOver) {
-    const FileEntry entry{"x", 6, crc_of("abcdef")};
+    const FileEntry entry = file_entry("x", "abcdef");
     for (int kind = 0; kind < 6; ++kind) {
         SCOPED_TRACE(kind);
         fs::remove_all(out());
@@ -896,7 +906,7 @@ TEST_F(FetchTest, InvalidOrUnusableSavedFilesStartOver) {
         fs::create_directories(dir);
         auto old = entry;
         if (kind == 1) {
-            old.crc ^= 1;  // changed on the server, same size
+            old.sha256[0] ^= std::byte{1};  // same name, size and CRC, different identity
         }
         const std::vector<axon::detail::Saved> saved{{old, kind >= 4 ? 6u : 3u, crc_of("abc")}};
         axon::detail::save_checkpoint(dir / ".axon-state", saved);
@@ -924,7 +934,7 @@ TEST_F(FetchTest, InvalidOrUnusableSavedFilesStartOver) {
 }
 
 TEST_F(FetchTest, CheckpointIsPublishedWhileTheDownloadIsStillRunning) {
-    const FileEntry entry{"x", 6, crc_of("abcdef")};
+    const FileEntry entry = file_entry("x", "abcdef");
     std::vector<axon::detail::Saved> during;
     {
         const FakeServer server{[&](Socket& sock) {

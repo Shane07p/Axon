@@ -309,7 +309,7 @@ Download::Link Download::open_session() {
 }
 
 // Takes the file list of a new session. A file listed with the same name,
-// size and CRC-32 as before keeps its progress (a finished file stays
+// size and hashes as before keeps its progress (a finished file stays
 // finished); any other starts from scratch. Unfinished files that are no
 // longer listed lose their temporary file.
 void Download::adopt(const std::vector<FileEntry>& files) {
