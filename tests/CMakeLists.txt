@@ -25,6 +25,7 @@ add_executable(axon_unit_tests
     unit/messages_test.cpp
     unit/server_test.cpp
     unit/session_test.cpp
+    unit/sha256_test.cpp
     unit/socket_test.cpp
     unit/version_test.cpp)
 target_link_libraries(axon_unit_tests PRIVATE axon_core GTest::gtest_main)

@@ -44,6 +44,7 @@ add_library(axon_core
     src/protocol/bytes.cpp
     src/protocol/frame.cpp
     src/protocol/messages.cpp
+    src/sha256.cpp
     src/storage/dataset.cpp
     src/storage/file.cpp
     src/transfer/checkpoint.cpp
