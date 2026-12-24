@@ -45,11 +45,26 @@ TEST(Session, CountsBytesSentAgainInAnyOrder) {
     EXPECT_EQ(s.stats().redundant, 30u);
     EXPECT_EQ(s.bytes_left(), 70u);
     s.record_sent(0, 80, 20);  // touches 0..80
-    s.record_sent(1, 0, 50);
     EXPECT_EQ(s.stats().redundant, 30u);
+    s.record_sent(1, 20, 10);
+    s.record_sent(1, 0, 50);  // 20..30 again, although file 0 was sent past this offset too
+    EXPECT_EQ(s.stats().redundant, 40u);
     EXPECT_EQ(s.bytes_left(), 0u);
     s.record_sent(0, 0, 100);
-    EXPECT_EQ(s.stats().redundant, 130u);
+    EXPECT_EQ(s.stats().redundant, 140u);
+}
+
+TEST(Session, ForgetsRangesRatherThanGrowWithoutLimit) {
+    Session s{1, std::make_shared<const Topic>(Topic{.name = "t", .dir = "/nowhere", .files = {{"a", 10'000, 0}}})};
+    for (std::uint64_t i = 0; i < 5000; ++i) {
+        s.record_sent(0, 2 * i, 1);  // every other byte: nothing merges
+    }
+    s.record_sent(0, 0, 1);
+    EXPECT_EQ(s.stats().redundant, 0u) << "byte 0 was forgotten";
+    s.record_sent(0, 9998, 1);
+    EXPECT_EQ(s.stats().redundant, 1u) << "recent ranges are still known";
+    s.record_sent(0, 0, 10'000);
+    EXPECT_EQ(s.bytes_left(), 0u) << "must not wrap around";
 }
 
 TEST(Session, CountsConnections) {
@@ -72,7 +87,7 @@ TEST(Session, OwnsItsTopicUntilTheSessionEnds) {
 }
 
 TEST(SessionTable, IdsAreRandomNonZeroAndUnique) {
-    SessionTable table{10min};
+    SessionTable table{10min, 1000};
     std::set<std::uint64_t> ids;
     for (int i = 0; i < 200; ++i) {
         const auto s = table.create(topic);
@@ -84,7 +99,7 @@ TEST(SessionTable, IdsAreRandomNonZeroAndUnique) {
 }
 
 TEST(SessionTable, FindAndFinish) {
-    SessionTable table{10min};
+    SessionTable table{10min, 1000};
     const auto id = table.create(topic)->id();
     ASSERT_NE(table.find(id), nullptr);
     EXPECT_EQ(&table.find(id)->topic(), topic.get());
@@ -94,7 +109,7 @@ TEST(SessionTable, FindAndFinish) {
 }
 
 TEST(SessionTable, IdleSessionExpires) {
-    SessionTable table{50ms};
+    SessionTable table{50ms, 1000};
     const auto id = table.create(topic)->id();  // nobody keeps a reference
     std::this_thread::sleep_for(120ms);
     EXPECT_EQ(table.find(id), nullptr);
@@ -102,14 +117,28 @@ TEST(SessionTable, IdleSessionExpires) {
 }
 
 TEST(SessionTable, SessionInUseDoesNotExpire) {
-    SessionTable table{50ms};
+    SessionTable table{50ms, 1000};
     const std::shared_ptr<Session> held = table.create(topic);  // a connection is using it
     std::this_thread::sleep_for(120ms);
     EXPECT_EQ(table.find(held->id()), held);
 }
 
+TEST(SessionTable, FullTableForgetsTheSessionUnusedForLongest) {
+    SessionTable table{10min, 3};
+    const std::shared_ptr<Session> held = table.create(topic);  // oldest, but in use
+    const auto a = table.create(topic)->id();
+    const auto b = table.create(topic)->id();
+    table.find(a)->record_sent(0, 0, 1);  // now `b` is the one unused for longest
+    const auto c = table.create(topic)->id();
+    EXPECT_EQ(table.size(), 3u);
+    EXPECT_EQ(table.find(b), nullptr);
+    EXPECT_NE(table.find(a), nullptr);
+    EXPECT_NE(table.find(c), nullptr);
+    EXPECT_EQ(table.find(held->id()), held);
+}
+
 TEST(SessionTable, ActivityKeepsASessionAlive) {
-    SessionTable table{150ms};
+    SessionTable table{150ms, 1000};
     const auto id = table.create(topic)->id();
     for (int i = 0; i < 4; ++i) {
         std::this_thread::sleep_for(60ms);

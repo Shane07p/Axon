@@ -21,6 +21,7 @@ namespace axon::detail {
 struct Stream {
     std::uint64_t id = 0;  // the server's connection number, for logs
     Socket sock;           // switched to non-blocking by the worker
+    ConnectionSlot slot;
     FaultPlan fault;
 };
 

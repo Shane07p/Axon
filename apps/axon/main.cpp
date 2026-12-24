@@ -30,7 +30,7 @@
 namespace {
 
 constexpr std::string_view usage =
-    "usage: axon serve --root DIR [--port PORT] [--bind ADDRESS]\n"
+    "usage: axon serve --root DIR [--port PORT] [--bind ADDRESS] [--max-connections N]\n"
     "                  [--fail-prob P [--seed N]]   cut connections on purpose, for testing\n"
     "       axon fetch HOST[:PORT] TOPIC [--output DIR] [--connections N]\n"
     "       axon list HOST[:PORT]\n"
@@ -81,11 +81,11 @@ std::uint64_t parse_seed(std::string_view s) {
     return seed;
 }
 
-std::size_t parse_connections(std::string_view s) {
+std::size_t parse_count(std::string_view option, std::string_view s, unsigned max) {
     unsigned n = 0;
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
-    if (ec != std::errc{} || end != s.data() + s.size() || n < 1 || n > 64) {
-        throw UsageError(std::format("--connections needs a number from 1 to 64, not '{}'", s));
+    if (ec != std::errc{} || end != s.data() + s.size() || n < 1 || n > max) {
+        throw UsageError(std::format("{} needs a number from 1 to {}, not '{}'", option, max, s));
     }
     return n;
 }
@@ -140,7 +140,7 @@ void install_signal_handlers() {
 
 int serve(std::span<char* const> args) {
     const Options opts =
-        parse_options(args, {"--root", "--port", "--bind", "--fail-prob", "--seed"});
+        parse_options(args, {"--root", "--port", "--bind", "--max-connections", "--fail-prob", "--seed"});
     if (!opts.contains("--root")) {
         throw UsageError("serve needs --root DIR");
     }
@@ -148,6 +148,9 @@ int serve(std::span<char* const> args) {
         throw UsageError("--seed only makes sense with --fail-prob");
     }
     axon::ServerConfig config;
+    if (opts.contains("--max-connections")) {
+        config.max_connections = parse_count("--max-connections", opts.at("--max-connections"), 65535);
+    }
     if (opts.contains("--fail-prob")) {
         config.fault.probability = parse_probability(opts.at("--fail-prob"));
         config.fault.seed = opts.contains("--seed") ? parse_seed(opts.at("--seed")) : random_seed();
@@ -193,7 +196,7 @@ int fetch(std::span<char* const> args) {
     const Options opts = parse_options(args.subspan(2), {"--output", "--connections"});
     const std::filesystem::path output{opts.contains("--output") ? opts.at("--output") : "."};
     const std::size_t connections =
-        opts.contains("--connections") ? parse_connections(opts.at("--connections")) : 1;
+        opts.contains("--connections") ? parse_count("--connections", opts.at("--connections"), 64) : 1;
 
     const axon::FetchStats stats = axon::fetch(
         {.host = server.host,

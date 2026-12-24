@@ -67,7 +67,7 @@ Server::Server(Dataset dataset, Listener listener, ServerConfig config)
     : listener_{std::move(listener)},
       port_{listener_.local_port()},
       config_{config},
-      sessions_{config.session_ttl},
+      sessions_{config.session_ttl, config.max_sessions},
       wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)} {
     if (!wake_) {
         detail::throw_errno("eventfd");
@@ -143,6 +143,10 @@ void Server::handshake(Conn& conn, const std::string& who) {
     Socket& sock = conn.sock;
     MessageReader reader{max_request_len};
     const auto first = reader.read(sock);
+    {
+        const std::lock_guard lock{mu_};
+        conn.deadline = Session::Clock::time_point::max();  // in time
+    }
     if (!first) {
         return;  // connected and left without a word
     }
@@ -189,6 +193,7 @@ void Server::handshake(Conn& conn, const std::string& who) {
     hand_off(session, detail::Stream{
                           .id = conn.id,
                           .sock = take_socket(conn),
+                          .slot = std::move(conn.slot),
                           .fault = FaultPlan{config_.fault, conn.id,
                                              session->bytes_left() / get->connections}});
 }
@@ -246,7 +251,7 @@ void Server::run() {
             {.fd = listener_.fd(), .events = POLLIN, .revents = 0},
             {.fd = wake_.get(), .events = POLLIN, .revents = 0},
         }};
-        if (::poll(fds.data(), fds.size(), -1) < 0) {
+        if (::poll(fds.data(), fds.size(), close_late_handshakes()) < 0) {
             if (errno == EINTR) {
                 continue;
             }
@@ -258,7 +263,11 @@ void Server::run() {
         try {
             if (auto sock = listener_.try_accept()) {
                 reap();
-                spawn(std::move(*sock));
+                if (open_.load() < config_.max_connections) {
+                    spawn(std::move(*sock));
+                } else {
+                    refuse_busy(std::move(*sock));
+                }
             }
         } catch (const std::system_error& e) {
             // e.g. out of file descriptors: back off instead of spinning on poll().
@@ -277,11 +286,46 @@ void Server::run() {
     close_all();
 }
 
+// A total limit, not one per read: otherwise a client sending a byte now and
+// then could hold its thread for hours.
+int Server::close_late_handshakes() {
+    const std::lock_guard lock{mu_};
+    const auto now = Session::Clock::now();
+    auto next = Session::Clock::time_point::max();
+    for (Conn& conn : conns_) {
+        if (conn.deadline <= now) {
+            log_msg("conn {}: no request within {} ms", conn.id, config_.handshake_timeout.count());
+            conn.sock.shutdown();  // its thread sees the end of the stream and returns
+            conn.deadline = Session::Clock::time_point::max();
+        }
+        next = std::min(next, conn.deadline);
+    }
+    if (next == Session::Clock::time_point::max()) {
+        return -1;
+    }
+    const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now);
+    return static_cast<int>(std::min<std::int64_t>(wait.count(), 60'000));
+}
+
+void Server::refuse_busy(Socket sock) {
+    log_msg("refused a connection: {} are open", config_.max_connections);
+    try {
+        // Cannot block: this small frame fits the new socket's send buffer. The
+        // request is left unread, so closing resets the connection, but only
+        // after the reply: the client still gets to read it.
+        send_message(sock, Err{.code = ErrCode::Busy, .reason = "too many connections; try again later"});
+    } catch (const std::exception&) {  // the client is gone
+    }
+}
+
 void Server::spawn(Socket sock) {
     const std::lock_guard lock{mu_};
     Conn& conn = conns_.emplace_back();
     conn.id = next_id_++;
     conn.sock = std::move(sock);
+    open_.fetch_add(1);
+    conn.slot.reset(&open_);
+    conn.deadline = Session::Clock::now() + config_.handshake_timeout;
     try {
         conn.thread = std::jthread{[this, &conn] {
             serve(conn);
@@ -317,6 +361,8 @@ void Server::serve(Conn& conn) {
         }
     }
     const std::lock_guard lock{mu_};
+    conn.deadline = Session::Clock::time_point::max();
+    conn.slot.reset();     // before the client can see the end and connect again
     conn.sock.shutdown();  // (unless handed off) the client sees EOF now; the fd closes on reap
 }
 

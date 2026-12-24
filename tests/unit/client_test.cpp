@@ -555,6 +555,41 @@ TEST_F(FetchTest, ParallelDownloadSurvivesFrequentCuts) {
     EXPECT_EQ(server.stats().redundant_bytes, 0u);
 }
 
+TEST_F(FetchTest, DownloadsWithFewerConnectionsThanAskedWhenTheServerIsBusy) {
+    for (int i = 0; i < 40; ++i) {
+        write_file(data() / "t" / std::to_string(i), std::string(50'000, static_cast<char>('a' + i % 26)));
+    }
+    LiveServer server{data(), {.idle_timeout = 5s, .max_connections = 2}};
+    std::atomic<int> refused = 0;
+    (void)axon::fetch({.host = "127.0.0.1",
+                       .port = server.port(),
+                       .topic = "t",
+                       .output = out(),
+                       .connections = 8,
+                       .timeout = 5s,
+                       .on_retry = [&](const std::string& why, auto) { refused += why.find("BUSY") != std::string::npos ? 1 : 0; }});
+    EXPECT_GT(refused, 0);
+    expect_identical("t");
+}
+
+TEST_F(FetchTest, WaitsForABusyServer) {
+    FakeServer server{[](Socket& sock, int index) {
+                          MessageReader reader;
+                          (void)reader.read(sock);  // GET
+                          if (index < 2) {
+                              send_message(sock, Err{.code = ErrCode::Busy, .reason = "full"});
+                              return;
+                          }
+                          send_message(sock, Ok{.session_id = 7, .files = std::vector{file_entry("x", "abc")}});
+                          (void)reader.read(sock);  // REQ
+                          send_message(sock, Data{.bytes = bytes("abc")});
+                          (void)reader.read(sock);  // ACK
+                      },
+                      3};
+    EXPECT_EQ(fetch_from(server.port(), "t").connections, 3u);
+    EXPECT_EQ(read_file(out() / "t" / "x"), "abc");
+}
+
 TEST_F(FetchTest, ConnectionThatIsCutHandsItsFileToAnother) {
     // Both files span several frames, so whichever one the first connection
     // asks for (that depends on thread timing) can be cut mid-frame.

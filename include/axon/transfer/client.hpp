@@ -81,6 +81,7 @@ struct FetchStats {
 // restarted, say), a new session is opened, and every file whose name, size
 // and hashes are unchanged keeps what was already downloaded; the others start
 // over. The very first connect is not retried, so a wrong address fails at once.
+// A server that is BUSY is tried again with the same backoff.
 // Progress is checkpointed about once a second and on failure; rerunning fetch
 // keeps saved data for unchanged files, including files already completed.
 // A file that changed on the server also means a new session, at most

@@ -1,16 +1,26 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <vector>
+#include <utility>
 
 #include "axon/storage/dataset.hpp"
 
 namespace axon {
+
+namespace detail {
+// Counts one open connection for as long as it lives.
+struct ReleaseSlot {
+    void operator()(std::atomic<std::size_t>* open) const noexcept { open->fetch_sub(1); }
+};
+using ConnectionSlot = std::unique_ptr<std::atomic<std::size_t>, ReleaseSlot>;
+}  // namespace detail
 
 struct SessionStats {
     std::uint64_t payload = 0;    // file bytes sent
@@ -48,8 +58,8 @@ private:
     std::uint64_t total_bytes_ = 0;  // set once in the constructor
     const Clock::time_point started_ = Clock::now();
     mutable std::mutex mu_;
-    // What was sent of each file: disjoint ranges, start to end. Guarded by mu_.
-    std::vector<std::map<std::uint64_t, std::uint64_t>> sent_;
+    // What was sent: disjoint ranges, from {file id, start} to end. Guarded by mu_.
+    std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t> sent_;
     SessionStats stats_;  // guarded by mu_
     Clock::time_point last_active_ = started_;
 };
@@ -58,7 +68,9 @@ private:
 class SessionTable {
 public:
     // A session with no connection and no activity for `idle_ttl` is dropped.
-    explicit SessionTable(std::chrono::milliseconds idle_ttl) : ttl_{idle_ttl} {}
+    // So is the one idle for longest when there are `max_sessions` already.
+    SessionTable(std::chrono::milliseconds idle_ttl, std::size_t max_sessions)
+        : ttl_{idle_ttl}, max_sessions_{max_sessions} {}
 
     // A new session with a random, unguessable, non-zero id.
     [[nodiscard]] std::shared_ptr<Session> create(std::shared_ptr<const Topic> topic);
@@ -73,6 +85,7 @@ private:
     void expire_idle();  // requires mu_
 
     const std::chrono::milliseconds ttl_;
+    const std::size_t max_sessions_;
     mutable std::mutex mu_;
     std::unordered_map<std::uint64_t, std::shared_ptr<Session>> sessions_;
 };

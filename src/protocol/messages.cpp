@@ -315,6 +315,8 @@ std::string_view to_string(ErrCode code) noexcept {
             return "INTERNAL";
         case ErrCode::FileChanged:
             return "FILE_CHANGED";
+        case ErrCode::Busy:
+            return "BUSY";
     }
     return "UNKNOWN_ERROR";
 }

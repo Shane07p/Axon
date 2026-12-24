@@ -80,6 +80,7 @@ enum class ErrCode : std::uint16_t {
     BadRange = 6,
     Internal = 7,
     FileChanged = 8,
+    Busy = 9,
 };
 
 // Either direction: the request failed and the connection will close.

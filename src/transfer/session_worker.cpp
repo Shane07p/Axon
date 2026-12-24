@@ -28,7 +28,9 @@ using namespace proto;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t max_request_len = 4096;  // REQ and ACK are small
+constexpr std::size_t max_pending = 64;        // ranges one connection may have waiting
 constexpr int frames_per_turn = 16;            // keeps one busy connection from starving the rest
+constexpr int reads_per_turn = 16;             // the same for one that never stops sending
 constexpr auto drain_time = std::chrono::seconds{2};  // how long a closing connection may linger
 constexpr std::size_t data_start = frame_header_len + data_header_len;  // file bytes in a DATA frame
 
@@ -169,14 +171,15 @@ private:
     // Reads what has arrived and handles each complete request in it.
     void read_input(Link& l) {
         std::array<std::byte, 4096> buf{};
-        for (;;) {
+        for (int reads = 0; reads < reads_per_turn; ++reads) {
             const ssize_t n = ::recv(l.stream.sock.fd(), buf.data(), buf.size(), 0);
             if (n > 0 && l.draining) {
                 continue;  // closing: drop whatever the client still sends
             }
             if (n > 0) {
-                l.last_active = Clock::now();
+                // Once refused, only reading our reply counts as activity.
                 if (!l.err && !l.close_after_flush) {
+                    l.last_active = Clock::now();
                     l.in.insert(l.in.end(), buf.begin(), buf.begin() + n);
                     parse(l);
                 }
@@ -222,6 +225,10 @@ private:
             l.in.erase(l.in.begin(), l.in.begin() + static_cast<std::ptrdiff_t>(frame_header_len + len));
             if (const auto* req = std::get_if<Req>(&msg)) {
                 l.pending.insert(l.pending.end(), req->ranges.begin(), req->ranges.end());
+                if (l.pending.size() > max_pending) {
+                    refuse(l, ErrCode::BadRequest, "too many ranges requested at once");
+                    return;
+                }
             } else if (std::holds_alternative<Ack>(msg)) {
                 finish(l);
                 return;

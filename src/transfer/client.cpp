@@ -319,7 +319,8 @@ Download::Link Download::open_session() {
                 throw;
             }
         } catch (const ServerError& e) {
-            if (e.code != ErrCode::FileChanged || !backoff.failed(false)) {
+            const bool passing = e.code == ErrCode::FileChanged || e.code == ErrCode::Busy;
+            if (!passing || !backoff.failed(false)) {
                 throw;
             }
         }
@@ -410,6 +411,9 @@ void Download::worker(std::size_t index, std::optional<Link> link) {
         } catch (const ServerError& e) {
             if (e.code == ErrCode::SessionNotFound || e.code == ErrCode::FileChanged) {
                 abort(e.code == ErrCode::FileChanged ? std::current_exception() : nullptr, true);
+            } else if (e.code == ErrCode::Busy) {
+                error = std::current_exception();
+                reason = e.what();
             } else {
                 abort(std::current_exception(), false);
             }

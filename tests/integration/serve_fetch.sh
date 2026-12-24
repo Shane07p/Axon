@@ -130,6 +130,7 @@ expect_rc 2 "$AXON" fetch "$SERVER"
 expect_rc 2 "$AXON" fetch "::1:$PORT" mixed
 expect_rc 2 "$AXON" list "$SERVER" extra
 expect_rc 2 "$AXON" serve --root "$DATA" --port 70000
+expect_rc 2 "$AXON" serve --root "$DATA" --max-connections 0
 expect_rc 1 "$AXON" serve --root "$WORK/missing" --port 0
 expect_rc 1 "$AXON" serve --root "$DATA" --port "$PORT" --bind 127.0.0.1  # port taken
 

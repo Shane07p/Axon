@@ -254,6 +254,171 @@ TEST_F(ServerTest, AbandonedSessionExpires) {
 
 // --- the session event loop ---
 
+// --- limits ---
+
+TEST_F(ServerTest, ConnectionsBeyondTheLimitAreToldBusy) {
+    start({.idle_timeout = 5s, .max_connections = 2});
+    auto active = connect();
+    MessageReader reader;
+    (void)ask(active, reader, Get{.topic = "animals"});
+    std::optional<Socket> silent = connect();  // no request yet, but it counts too
+    for (int i = 0; i < 3; ++i) {
+        auto extra = connect();
+        MessageReader r;
+        const auto reply = ask(extra, r, List{});
+        ASSERT_TRUE(std::holds_alternative<Err>(reply));
+        EXPECT_EQ(std::get<Err>(reply).code, ErrCode::Busy);
+    }
+    send_message(active, Req{{{.file_id = 1, .offset = 0, .length = 4}}});
+    EXPECT_EQ(receive(active, reader, 1, 0, 4), "meow") << "the others are not disturbed";
+
+    silent.reset();  // makes room, as soon as the server notices
+    bool served = false;
+    for (int i = 0; i < 500 && !served; ++i) {
+        auto next = connect();
+        MessageReader r;
+        served = std::holds_alternative<Topics>(ask(next, r, List{}));
+        std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_TRUE(served);
+}
+
+TEST_F(ServerTest, FinishedConnectionsMakeRoomAtOnce) {
+    start({.idle_timeout = 5s, .max_connections = 1});
+    for (int i = 0; i < 200; ++i) {
+        auto sock = connect();
+        MessageReader reader;
+        ASSERT_TRUE(std::holds_alternative<Topics>(ask(sock, reader, List{}))) << "connection " << i;
+        ASSERT_FALSE(reader.read(sock).has_value());
+    }
+}
+
+TEST_F(ServerTest, SlowHandshakeIsCutOffInTotalTimeNotPerRead) {
+    start({.idle_timeout = 5s, .handshake_timeout = 300ms});
+    auto quick = connect();
+    MessageReader reader;
+    (void)ask(quick, reader, Get{.topic = "animals"});
+
+    auto slow = connect();
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto frame = encode_frame(Get{.topic = std::string(200, 'x')});
+    bool closed = false;
+    for (std::size_t i = 0; i < frame.size() && !closed; ++i) {  // would take 10 s
+        try {
+            slow.send_all(std::span{frame}.subspan(i, 1));
+        } catch (const axon::NetworkError&) {
+            closed = true;
+        }
+        std::this_thread::sleep_for(50ms);
+    }
+    EXPECT_TRUE(closed);
+    EXPECT_GE(std::chrono::steady_clock::now() - t0, 300ms);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 3s);
+
+    send_message(quick, Req{{{.file_id = 1, .offset = 0, .length = 4}}});
+    EXPECT_EQ(receive(quick, reader, 1, 0, 4), "meow") << "the limit is for the first message only";
+}
+
+TEST_F(ServerTest, HandshakeLimitDoesNotCoverTheReply) {
+    for (int i = 0; i < 16'000; ++i) {  // a file list of 4.8 MB, more than socket buffers hold
+        write_file(dir_ / "wide" / (std::string(240, 'n') + std::to_string(10'000 + i)), "");
+    }
+    start({.idle_timeout = 5s, .handshake_timeout = 300ms});
+    auto sock = connect();
+    const int tiny = 4096;
+    ::setsockopt(sock.fd(), SOL_SOCKET, SO_RCVBUF, &tiny, sizeof tiny);
+    send_message(sock, Get{.topic = "wide"});
+    std::this_thread::sleep_for(700ms);  // the server is still sending when the limit passes
+    MessageReader reader;
+    const auto reply = reader.read(sock);
+    ASSERT_TRUE(reply.has_value());
+    ASSERT_TRUE(std::holds_alternative<Ok>(*reply));
+    const auto& files = std::get<Ok>(*reply).files;
+    ASSERT_TRUE(files.has_value());
+    EXPECT_EQ(files.value().size(), 16'000u);
+}
+
+TEST_F(ServerTest, OnlyALimitedNumberOfRangesMayWait) {
+    start();
+    const auto requests = [](int count) {  // several REQ frames, sent as one write
+        std::vector<std::byte> all;
+        for (int i = 0; i < count; ++i) {
+            const auto frame = encode_frame(Req{std::vector<Range>(16, {.file_id = 1, .offset = 0, .length = 4})});
+            all.insert(all.end(), frame.begin(), frame.end());
+        }
+        return all;
+    };
+    auto polite = connect();
+    MessageReader r1;
+    (void)ask(polite, r1, Get{.topic = "animals"});
+    polite.send_all(requests(4));
+    for (int i = 0; i < 64; ++i) {
+        ASSERT_EQ(receive(polite, r1, 1, 0, 4), "meow");
+    }
+
+    auto greedy = connect();
+    MessageReader r2;
+    (void)ask(greedy, r2, Get{.topic = "animals"});
+    greedy.send_all(requests(5));
+    const auto reply = r2.read(greedy);
+    ASSERT_TRUE(reply.has_value());
+    ASSERT_TRUE(std::holds_alternative<Err>(*reply));
+    EXPECT_EQ(std::get<Err>(*reply).code, ErrCode::BadRequest);
+}
+
+TEST_F(ServerTest, RefusedClientThatKeepsSendingButNeverReadsIsDropped) {
+    const std::string huge = pattern(20'000'000);
+    write_file(dir_ / "animals" / "huge.bin", huge);  // sorts last: file id 3
+    start({.idle_timeout = 1s});
+    auto sock = connect();
+    const int tiny = 4096;
+    ::setsockopt(sock.fd(), SOL_SOCKET, SO_RCVBUF, &tiny, sizeof tiny);
+    MessageReader reader;
+    (void)ask(sock, reader, Get{.topic = "animals"});
+    send_message(sock, Req{{{.file_id = 3, .offset = 0, .length = huge.size()}}});
+    // Each request wakes the server, which then tops up its socket buffer until
+    // a frame only partly fits: the refusal queued behind that frame is stuck.
+    for (int i = 0; i < 20; ++i) {
+        send_message(sock, Req{{{.file_id = 1, .offset = 0, .length = 4}}});
+        std::this_thread::sleep_for(25ms);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    bool closed = false;
+    while (!closed && std::chrono::steady_clock::now() - t0 < 8s) {
+        try {
+            send_message(sock, List{});  // not allowed here: the first one is refused
+        } catch (const axon::NetworkError&) {
+            closed = true;
+        }
+        std::this_thread::sleep_for(50ms);
+    }
+    EXPECT_TRUE(closed);
+}
+
+TEST_F(ServerTest, ClientThatNeverStopsSendingDoesNotStarveTheSessionsOthers) {
+    start();
+    auto sock = connect();
+    MessageReader r1;
+    const auto session = std::get<Ok>(ask(sock, r1, Get{.topic = "animals"})).session_id;
+    auto flood = connect();
+    MessageReader r2;
+    (void)ask(flood, r2, Get{.topic = "animals", .session_id = session});
+    const std::jthread sender{[&flood] {
+        const std::vector<std::byte> junk(1 << 20);
+        try {
+            for (;;) {
+                flood.send_all(junk);
+            }
+        } catch (const axon::NetworkError&) {  // the server drops it in the end
+        }
+    }};
+    std::this_thread::sleep_for(100ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    send_message(sock, Req{{{.file_id = 1, .offset = 0, .length = 4}}});
+    EXPECT_EQ(receive(sock, r1, 1, 0, 4), "meow");
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s);
+}
+
 TEST_F(ServerTest, SlowReaderDoesNotStallTheSessionsOtherConnections) {
     const std::string huge = pattern(20'000'000);
     write_file(dir_ / "animals" / "huge.bin", huge);  // sorts last: file id 3

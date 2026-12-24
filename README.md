@@ -9,7 +9,8 @@ going and the transfer resumes from the exact byte.
 > Status: work in progress. `axon serve`, `axon list` and `axon fetch` work;
 > a download can use several connections, also for a single large file, and
 > survives dropped ones, server restarts, client restarts and files changed
-> during a transfer. Next: limits that protect the server.
+> during a transfer. The server limits what any client can make it hold. Next:
+> randomized tests with malformed input.
 
 ## Run
 
@@ -27,6 +28,10 @@ axon serve --root ./datasets --port 9000
 
 Ctrl+C stops the server cleanly (a second Ctrl+C forces it). Symlinks,
 nested folders and unreadable files are skipped with a warning.
+
+The server holds at most 256 connections (`--max-connections N`). Further clients
+are told `BUSY`, and `axon fetch` tries again with backoff. A client must send its
+first request within 10 seconds, and is dropped after a minute without activity.
 
 ```sh
 axon list localhost:9000
