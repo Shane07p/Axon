@@ -139,7 +139,7 @@ private:
     // Queue operations, all under mu_.
     std::vector<Task> claim(bool& send_ack);
     void give_back(std::vector<Task>& tasks);
-    void abort(std::exception_ptr error, bool session_lost);
+    void abort(std::exception_ptr fatal);
     bool is_aborted();
     bool all_done();
     bool sleep_unless_aborted(std::chrono::milliseconds wait);
@@ -177,11 +177,10 @@ private:
     std::size_t done_ = 0;                // files, guarded by mu_
     std::vector<Socket*> live_;           // guarded by mu_: sockets to shut on abort
     bool aborted_ = false;                // guarded by mu_
-    bool session_lost_ = false;           // guarded by mu_
+    std::optional<ServerError> lost_;     // guarded by mu_: why the session ended
     bool ack_claimed_ = false;            // guarded by mu_
     std::exception_ptr fatal_;            // guarded by mu_
     std::exception_ptr last_error_;       // guarded by mu_
-    std::exception_ptr changed_;          // a FileChanged reply, guarded by mu_
     bool saving_ = false;                 // guarded by mu_: a connection is saving a checkpoint
     Clock::time_point last_save_ = Clock::now();  // guarded by mu_
 };
@@ -189,9 +188,10 @@ private:
 FetchStats Download::run() {
     const auto start = Clock::now();
     restore();
-    Backoff changes{req_.retry, seed_};
+    Backoff losses{req_.retry, seed_};
     try {
         for (;;) {
+            const std::uint64_t before = received_.load();
             work(open_session());
             // Every worker has finished; nothing else touches the state now.
             if (fatal_) {
@@ -200,20 +200,21 @@ FetchStats Download::run() {
             if (done_ == files_.size()) {
                 break;
             }
-            if (!session_lost_) {
+            if (!lost_) {
                 std::rethrow_exception(last_error_);  // every connection gave up
             }
-            if (changed_) {
-                if (!changes.failed(false)) {
-                    std::rethrow_exception(changed_);
-                }
-                const auto wait = changes.next_wait();
-                if (req_.on_retry) {
-                    req_.on_retry("server refused: FILE_CHANGED; opening a new session", wait);
-                }
-                std::this_thread::sleep_for(wait);
+            // The server forgot the session, or a file changed: open a new one.
+            // Bytes received count as progress only in the first case, since a
+            // file that keeps changing could bring some every time.
+            if (!losses.failed(lost_->code == ErrCode::SessionNotFound && received_.load() > before)) {
+                throw *lost_;
             }
-            reset();  // the server forgot the session: open a new one
+            const auto wait = losses.next_wait();
+            if (req_.on_retry) {
+                req_.on_retry(std::format("{}; opening a new session", lost_->what()), wait);
+            }
+            std::this_thread::sleep_for(wait);
+            reset();
         }
         fs::remove(dir_ / ".axon-state");
     } catch (...) {
@@ -410,12 +411,16 @@ void Download::worker(std::size_t index, std::optional<Link> link) {
             return;
         } catch (const ServerError& e) {
             if (e.code == ErrCode::SessionNotFound || e.code == ErrCode::FileChanged) {
-                abort(e.code == ErrCode::FileChanged ? std::current_exception() : nullptr, true);
+                {
+                    const std::lock_guard lock{mu_};
+                    lost_ = lost_ ? lost_ : e;
+                }
+                abort(nullptr);
             } else if (e.code == ErrCode::Busy) {
                 error = std::current_exception();
                 reason = e.what();
             } else {
-                abort(std::current_exception(), false);
+                abort(std::current_exception());
             }
         } catch (const ConnectionClosed& e) {
             error = std::current_exception();
@@ -424,7 +429,7 @@ void Download::worker(std::size_t index, std::optional<Link> link) {
             error = std::current_exception();
             reason = e.what();
         } catch (...) {
-            abort(std::current_exception(), false);
+            abort(std::current_exception());
         }
         if (link) {
             track(&link->sock, false);
@@ -617,16 +622,12 @@ void Download::give_back(std::vector<Task>& tasks) {
 }
 
 // Stops every connection: shuts their sockets so none stays blocked.
-void Download::abort(std::exception_ptr error, bool session_lost) {
+void Download::abort(std::exception_ptr fatal) {
     {
         const std::lock_guard lock{mu_};
-        if (error) {
-            auto& destination = session_lost ? changed_ : fatal_;
-            if (!destination) {
-                destination = std::move(error);
-            }
+        if (!fatal_) {
+            fatal_ = std::move(fatal);
         }
-        session_lost_ = session_lost_ || session_lost;
         aborted_ = true;
         for (Socket* sock : live_) {
             sock->shutdown();
@@ -670,10 +671,9 @@ void Download::reset() {
     session_ = 0;
     live_.clear();
     aborted_ = false;
-    session_lost_ = false;
+    lost_.reset();
     ack_claimed_ = false;
     last_error_ = nullptr;
-    changed_ = nullptr;
 }
 
 }  // namespace

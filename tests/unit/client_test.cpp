@@ -418,7 +418,7 @@ TEST_F(FetchTest, ServerRestartMidDownloadKeepsWhatArrived) {
         std::in_place, data(),
         axon::ServerConfig{.idle_timeout = 5s, .fault = {.probability = 1, .seed = 1}}};
     const std::uint16_t port = server->port();
-    std::atomic<int> cut = 0;
+    std::atomic<int> retries = 0;
     std::atomic<bool> restarted = false;
     std::atomic<bool> ended = false;
     FetchStats stats;
@@ -432,7 +432,7 @@ TEST_F(FetchTest, ServerRestartMidDownloadKeepsWhatArrived) {
                                  .connections = 2,
                                  .timeout = 5s,
                                  .on_retry = [&](const std::string&, std::chrono::milliseconds) {
-                                     ++cut;
+                                     ++retries;
                                      restarted.wait(false);
                                  }});
         } catch (...) {
@@ -440,7 +440,7 @@ TEST_F(FetchTest, ServerRestartMidDownloadKeepsWhatArrived) {
         }
         ended = true;
     }};
-    while (cut < 2 && !ended) {
+    while (retries < 2 && !ended) {
         std::this_thread::sleep_for(1ms);
     }
     server.reset();
@@ -452,7 +452,7 @@ TEST_F(FetchTest, ServerRestartMidDownloadKeepsWhatArrived) {
         std::rethrow_exception(error);
     }
     expect_identical("t");
-    EXPECT_EQ(cut, 2);
+    EXPECT_EQ(retries, 3) << "two cut connections, then one new session";
     EXPECT_EQ(stats.received, stats.bytes) << "what arrived before the restart was not fetched again";
     EXPECT_GT(stats.kept, 0u);
     server->stop();
@@ -1145,11 +1145,17 @@ TEST_F(FetchTest, ChangedCompletedCheckpointFileIsNotSkipped) {
     EXPECT_EQ(read_file(out() / "t" / "x"), "AFTER!");
 }
 
-TEST_F(FetchTest, RepeatedFileChangesGiveUpWithinTheRetryLimit) {
-    for (const bool during_handshake : {false, true}) {
-        SCOPED_TRACE(during_handshake);
+TEST_F(FetchTest, SessionsLostAgainAndAgainGiveUpWithinTheRetryLimit) {
+    struct Case {
+        ErrCode code;
+        bool during_handshake;
+    };
+    const std::string content = "abcdef";
+    for (const auto& [code, during_handshake] : {Case{ErrCode::FileChanged, false}, Case{ErrCode::FileChanged, true},
+                                                 Case{ErrCode::SessionNotFound, false}}) {
+        SCOPED_TRACE(std::string{to_string(code)} + (during_handshake ? " to GET" : " to REQ"));
         std::atomic<int> attempts{0};
-        const FakeServer server{[&](Socket& sock, int i) {
+        const FakeServer server{[&, code, during_handshake](Socket& sock, int i) {
             MessageReader reader;
             (void)reader.read(sock);
             ++attempts;
@@ -1158,21 +1164,62 @@ TEST_F(FetchTest, RepeatedFileChangesGiveUpWithinTheRetryLimit) {
                 return;
             }
             if (!during_handshake) {
-                send_message(sock, Ok{.session_id = 7, .files = std::vector<FileEntry>{file_entry("x", "abc")}});
+                send_message(sock, Ok{.session_id = 7, .files = std::vector<FileEntry>{file_entry("x", content)}});
                 (void)reader.read(sock);
+                if (code == ErrCode::FileChanged) {  // bytes must not make up for a change
+                    const auto at = static_cast<std::size_t>(i);
+                    send_message(sock, Data{.offset = at, .bytes = bytes(content).subspan(at, 1)});
+                }
             }
-            send_message(sock, Err{.code = ErrCode::FileChanged, .reason = "still changing"});
+            send_message(sock, Err{.code = code, .reason = "once more"});
         }, 4};
         try {
             (void)axon::fetch({.host = "127.0.0.1", .port = server.port(), .topic = "t",
                                 .output = out(), .timeout = 5s,
                                 .retry = {.max_failures = 3, .first_delay = 1ms, .max_delay = 1ms}});
-            FAIL() << "continuously changing files must not loop forever";
+            FAIL() << "must not loop forever";
         } catch (const axon::ServerError& e) {
-            EXPECT_EQ(e.code, ErrCode::FileChanged);
+            EXPECT_EQ(e.code, code);
         }
         EXPECT_EQ(attempts, 3);
     }
+}
+
+TEST_F(FetchTest, GivingUpAfterALostSessionReportsTheLaterError) {
+    const FakeServer server{[](Socket& sock, int i) {
+        MessageReader reader;
+        (void)reader.read(sock);
+        send_message(sock, Ok{.session_id = 7, .files = std::vector<FileEntry>{file_entry("x", "abc")}});
+        (void)reader.read(sock);
+        if (i == 0) {
+            send_message(sock, Err{.code = ErrCode::SessionNotFound, .reason = "gone"});
+        }  // later connections are closed without a word
+    }, 3};
+    EXPECT_THROW((void)axon::fetch({.host = "127.0.0.1", .port = server.port(), .topic = "t",
+                                    .output = out(), .timeout = 5s,
+                                    .retry = {.max_failures = 2, .first_delay = 1ms, .max_delay = 1ms}}),
+                 axon::ConnectionClosed);
+}
+
+TEST_F(FetchTest, SessionsThatBringBytesDoNotCountAgainstTheRetryLimit) {
+    const std::string content = "abcde";
+    const FakeServer server{[&](Socket& sock, int i) {
+        MessageReader reader;
+        (void)reader.read(sock);
+        send_message(sock, Ok{.session_id = 7, .files = std::vector<FileEntry>{file_entry("x", content)}});
+        (void)reader.read(sock);
+        const auto at = static_cast<std::size_t>(i);  // one byte per session, then it is gone
+        send_message(sock, Data{.offset = at, .bytes = bytes(content).subspan(at, 1)});
+        if (at + 1 < content.size()) {
+            send_message(sock, Err{.code = ErrCode::SessionNotFound, .reason = "gone"});
+        } else {
+            (void)reader.read(sock);  // ACK
+        }
+    }, 5};
+    (void)axon::fetch({.host = "127.0.0.1", .port = server.port(), .topic = "t",
+                       .output = out(), .timeout = 5s,
+                       .retry = {.max_failures = 2, .first_delay = 1ms, .max_delay = 1ms}});
+    EXPECT_EQ(read_file(out() / "t" / "x"), content);
 }
 
 }  // namespace
