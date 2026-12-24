@@ -161,37 +161,36 @@ fi
 stop_server
 
 # --- real process restarts, with the same commands and default retry budget ---
-# Pause the server at halfway so even a fast loopback transfer stays unfinished.
-# 64 MiB is well beyond socket buffers; only the client is restarted in this case.
+# The server is paused except for an instant at a time, so a transfer cannot
+# finish early, however fast the network or slow the disk. 64 MiB is well beyond
+# socket buffers; only the client is restarted in this case.
 DATA=$WORK/restart-data
 mkdir -p "$DATA/restart"
 head -c 67108864 /dev/urandom > "$DATA/restart/large.bin"
 start_server
 
-start_fetch() {
-    "$AXON" fetch "$SERVER" restart --output "$1" --connections "${2:-1}" > "$WORK/client.log" 2>&1 &
-    CLIENT_PID=$!
+step_server() {
+    kill -0 "$CLIENT_PID" 2> /dev/null || fail "client exited before the interruption"
+    kill -CONT "$SERVER_PID"
+    sleep 0.002
+    kill -STOP "$SERVER_PID"
+    sleep 0.02
 }
 
-pause_halfway() {
-    local dir=$1 size
+# start_partial_fetch DIR KIB [CONNECTIONS]: starts a client and leaves the
+# server paused once at least KIB have arrived.
+start_partial_fetch() {
+    local dir=$1 kib=$2 have=0
+    kill -STOP "$SERVER_PID"
+    "$AXON" fetch "$SERVER" restart --output "$dir" --connections "${3:-1}" > "$WORK/client.log" 2>&1 &
+    CLIENT_PID=$!
     for _ in $(seq 1000); do
-        kill -0 "$CLIENT_PID" 2> /dev/null || fail "client exited before the interruption"
-        if [[ -e $dir/restart/f0511.bin ]]; then
-            kill -STOP "$SERVER_PID"
-            return
-        fi
-        for part in "$dir/restart"/.axon-*.part; do
-            # Allocated, not apparent, size: parallel chunks leave holes until they arrive.
-            size=$(($(stat -c %b "$part" 2> /dev/null || echo 0) * 512))
-            if ((size >= 33554432 && size < 67108864)); then
-                kill -STOP "$SERVER_PID"
-                return
-            fi
-        done
-        sleep 0.01
+        step_server
+        # Allocated, not apparent, size: parallel chunks leave holes until they arrive.
+        have=$(du -sk "$dir" 2> /dev/null | cut -f1) || true
+        ((${have:-0} < kib)) || return 0
     done
-    fail "download never reached halfway"
+    fail "only ${have:-0} KiB of $kib arrived"
 }
 
 check_restart() {
@@ -201,16 +200,16 @@ check_restart() {
 }
 
 OUT=$WORK/out-client-restart
-start_fetch "$OUT" 4  # four connections share the one file
-pause_halfway "$OUT"
-sleep 1.1  # cross the checkpoint interval before allowing the next DATA bytes
-kill -CONT "$SERVER_PID"
+start_partial_fetch "$OUT" 8192 4  # four connections share the one file
+sleep 1.1  # cross the checkpoint interval: the next DATA bytes trigger a save
 for _ in $(seq 1000); do
     [[ -s $OUT/restart/.axon-state ]] && break
-    kill -0 "$CLIENT_PID" 2> /dev/null || fail "client finished before writing a checkpoint"
-    sleep 0.01
+    if [[ -e $OUT/restart/.axon-state.tmp ]]; then
+        sleep 0.02  # being saved, which takes a while on a slow disk
+    else
+        step_server
+    fi
 done
-kill -STOP "$SERVER_PID"
 [[ -s $OUT/restart/.axon-state ]] || fail "no checkpoint before killing the client"
 [[ ! -e $OUT/restart/large.bin ]] || fail "client finished before it could be killed"
 kill -KILL "$CLIENT_PID"
@@ -232,8 +231,7 @@ head -c 4194304 /dev/urandom |
 start_server
 
 OUT=$WORK/out-server-restart
-start_fetch "$OUT"
-pause_halfway "$OUT"
+start_partial_fetch "$OUT" 2048
 stop_server
 [[ ! -e $OUT/restart/f1023.bin ]] || fail "client finished before the server restarted"
 start_server "$PORT"
@@ -246,8 +244,7 @@ grep -q "new session" "$WORK/server.log" || fail "restarted server never opened 
 
 # A same-size edit during a live topic download must refresh just the changed file.
 OUT=$WORK/out-file-changed
-start_fetch "$OUT"
-pause_halfway "$OUT"
+start_partial_fetch "$OUT" 2048
 head -c 4096 /dev/urandom > "$DATA/restart/f1023.bin"
 kill -CONT "$SERVER_PID"
 rc=0
