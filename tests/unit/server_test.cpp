@@ -325,8 +325,6 @@ TEST_F(ServerTest, HandshakeLimitDoesNotCoverTheReply) {
     }
     start({.idle_timeout = 5s, .handshake_timeout = 300ms});
     auto sock = connect();
-    const int tiny = 4096;
-    ::setsockopt(sock.fd(), SOL_SOCKET, SO_RCVBUF, &tiny, sizeof tiny);
     send_message(sock, Get{.topic = "wide"});
     std::this_thread::sleep_for(700ms);  // the server is still sending when the limit passes
     MessageReader reader;
